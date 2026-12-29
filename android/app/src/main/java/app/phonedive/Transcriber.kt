@@ -147,7 +147,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
     interface Callbacks {
         fun sttSpeechStart()
         fun sttPartial(text: String)
-        fun sttFinal(text: String)
+        fun sttFinal(text: String, verified: Boolean)
         fun sttLevel(level: Float)
         fun sttSpeechEnd()
         fun sttResumeListening() {}
@@ -159,6 +159,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
     private val vad = SileroVad(context)
     private val lock = Any()
     @Volatile private var run: Run? = null
+    @Volatile private var generation = 0L
 
     val active get() = run != null
 
@@ -167,29 +168,46 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
      * @param hold push-to-talk is down: the utterance starts now and ends at [endNow].
      * @param noSpeechMs stop with [Callbacks.sttNoSpeech] when no speech starts in this time. 0 means no limit.
      * @param testPcm read this 16 kHz mono PCM file as if it came from the microphone.
+     * @param wakeInput continue from the first unread sample of the wake detector's recorder.
      */
-    fun start(continuous: Boolean, hold: Boolean, noSpeechMs: Long, vocabulary: List<String>, testPcm: File? = null) {
+    fun start(
+        continuous: Boolean,
+        hold: Boolean,
+        noSpeechMs: Long,
+        vocabulary: List<String>,
+        testPcm: File? = null,
+        wakeInput: WakeInput? = null,
+    ) {
         val key = prefs.geminiKey
-        if (key.isNullOrBlank()) { main.post { cb.sttFailed("no Gemini key") }; return }
-        val r = Run(key, continuous, hold, noSpeechMs, vocabulary, testPcm)
-        synchronized(lock) {
+        if (key.isNullOrBlank()) {
+            wakeInput?.close()
+            main.post { cb.sttFailed("no Gemini key") }
+            return
+        }
+        val r = synchronized(lock) {
             stop()
-            run = r
+            Run(key, continuous, hold, noSpeechMs, vocabulary, testPcm, wakeInput, generation).also { run = it }
         }
         r.connect()
-        Thread({ loop(r) }, "PhoneDive-STT").start()
+        Thread({ loop(r) }, "Mojo-STT").start()
     }
 
     /** Push-to-talk released: end the utterance now. */
-    fun endNow() { run?.let { it.hold = false; it.endRequested = true } }
+    fun endNow() {
+        val current = run ?: return
+        current.capture.release { current.source?.close() }
+    }
 
     /** Stop without a result. No callback follows. */
     fun stop() {
         synchronized(lock) {
+            generation++
             val r = run ?: return
             run = null
             r.cancelled = true
             r.alive = false
+            r.source?.close() ?: r.wakeInput?.close()
+            r.ws?.cancel()
         }
     }
 
@@ -200,15 +218,18 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
     private inner class Run(
         val key: String,
         val continuous: Boolean,
-        @Volatile var hold: Boolean,
+        hold: Boolean,
         val noSpeechMs: Long,
         val vocabulary: List<String>,
         val testPcm: File?,
+        val wakeInput: WakeInput?,
+        val id: Long,
     ) {
         @Volatile var alive = true
         @Volatile var cancelled = false
-        @Volatile var endRequested = false
+        val capture = SpeechCapture(hold)
         @Volatile var ws: WebSocket? = null
+        @Volatile var source: Source? = null
         @Volatile var sock = 0
         val events = LinkedBlockingQueue<Ev>()
 
@@ -256,16 +277,21 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         }
     }
 
-    private fun post(r: Run, block: () -> Unit) = main.post { if (!r.cancelled) block() }
+    private fun post(r: Run, block: () -> Unit) = main.post {
+        if (!r.cancelled && r.id == generation) block()
+    }
 
     private fun loop(r: Run) {
         val startedAt = SystemClock.uptimeMillis()
-        val src: Source? = r.testPcm?.let { FileSource(it) } ?: openMic(r)
+        val src: Source? = r.wakeInput?.let { MicSource(it) } ?: r.testPcm?.let { FileSource(it) } ?: openMic(r)
         if (src == null) {
-            if (!r.cancelled) fail(r, "microphone is not available")
+            if (r.capture.released) post(r) { cb.sttNoSpeech() }
+            else if (!r.cancelled) fail(r, "microphone is not available")
             cleanup(r, null)
             return
         }
+        r.source = src
+        if (r.cancelled) { cleanup(r, src); return }
         vad.reset()
         val pauseMs = prefs.pauseMs
         val frame = ShortArray(SileroVad.FRAME)
@@ -325,6 +351,11 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
             post(r) { cb.sttSpeechStart() }
         }
         fun endTurn(now: Long, why: String) {
+            if (r.capture.pushToTalk) {
+                // Wait for the server without reading more audio, even at the turn length limit.
+                src.close()
+                micOpen = false
+            }
             flushBatch()
             send("{\"realtimeInput\":{\"activityEnd\":{}}}")
             endSentAt = now
@@ -348,7 +379,6 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
             state = WAITING
             turnDoneAt = 0L
             speechRun = 0
-            r.endRequested = false
             vad.reset()
             if (finalStr.isNotEmpty()) {
                 emptyFinalStreak = 0
@@ -366,22 +396,17 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                 r.connect()
             }
             if (text.isEmpty()) {
-                // Do not immediately kill the mic on a brief click/breath/background sound — keep waiting until noSpeechMs expires!
-                if (r.continuous) {
-                    waitingSince = now
-                    post(r) { cb.sttResumeListening() }
-                    return false
-                }
-                if (r.noSpeechMs > 0 && now - waitingSince > r.noSpeechMs) {
+                if (r.capture.stopOnEmpty(r.continuous, r.noSpeechMs, now - waitingSince)) {
                     post(r) { cb.sttNoSpeech() }
                     return true
                 }
+                if (r.continuous) waitingSince = now
                 post(r) { cb.sttResumeListening() }
                 return false
             }
             waitingSince = now
-            post(r) { cb.sttFinal(text) }
             if (!r.continuous) { src.close(); micOpen = false }
+            post(r) { cb.sttFinal(text, verified = !usedPartial && !timedOut) }
             return !r.continuous
         }
         /** @return true when the run must end. */
@@ -470,8 +495,23 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     if (handle(ev, SystemClock.uptimeMillis())) break
                     continue
                 }
-                if (src.read(frame) < frame.size) { if (r.alive) fail(r, "microphone read failed"); break }
+                val result = r.capture.readFrame(frame.size, state == SPEECH) { src.read(frame) }
                 if (!r.alive) break
+                when (result) {
+                    SpeechCapture.Frame.FAILED -> {
+                        fail(r, "microphone read failed")
+                        break
+                    }
+                    SpeechCapture.Frame.NO_SPEECH -> {
+                        post(r) { cb.sttNoSpeech() }
+                        break
+                    }
+                    SpeechCapture.Frame.END_TURN -> {
+                        endTurn(SystemClock.uptimeMillis(), "push-to-talk released")
+                        continue
+                    }
+                    SpeechCapture.Frame.AUDIO -> Unit
+                }
                 val now = SystemClock.uptimeMillis()
                 var sum = 0.0
                 for (s in frame) sum += s.toDouble() * s
@@ -480,14 +520,14 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                     val level = (((20 * log10(maxOf(rms, 1.0) / 32768.0)) + 60) / 4).toFloat().coerceIn(-2f, 10f)
                     post(r) { cb.sttLevel(level) }
                 }
-                val p = vad.prob(frame, rms)
+                val p = if (r.capture.pushToTalk) 1f else vad.prob(frame, rms)
                 when (state) {
                     WAITING, AWAIT -> {
                         preRoll.addLast(frame.copyOf())
                         if (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
                         if (state == WAITING) {
                             speechRun = if (p >= START_PROB) speechRun + 1 else 0
-                            if (speechRun >= START_FRAMES || r.hold) beginTurn(now)
+                            if (speechRun >= START_FRAMES || r.capture.pushToTalk) beginTurn(now)
                             else if (r.noSpeechMs > 0 && now - waitingSince > r.noSpeechMs) {
                                 L.d(TAG, "stt: no speech in ${r.noSpeechMs} ms")
                                 post(r) { cb.sttNoSpeech() }
@@ -506,13 +546,12 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
                             }
                         } else silenceFrames++
                         val silenceMs = silenceFrames * FRAME_MS
-                        if (!r.hold && !speechEndShown && silenceMs >= 400) {
+                        if (!r.capture.pushToTalk && !speechEndShown && silenceMs >= 400) {
                             speechEndShown = true
                             post(r) { cb.sttSpeechEnd() }
                         }
                         when {
-                            r.endRequested -> endTurn(now, "push-to-talk released")
-                            !r.hold && silenceMs >= pauseMs -> endTurn(now, "silence $silenceMs ms")
+                            !r.capture.pushToTalk && silenceMs >= pauseMs -> endTurn(now, "silence $silenceMs ms")
                             now - turnStartAt > MAX_TURN_MS -> endTurn(now, "maximum length")
                         }
                     }
@@ -552,15 +591,15 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // The wake word or the Android recognizer can hold the microphone for a moment. Try again a few times.
         for (attempt in 0 until 6) {
-            if (!r.alive) return null
+            if (!r.alive || r.capture.released) return null
             val rec = runCatching {
                 AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, SileroVad.FRAME * 16))
             }.getOrNull()
-            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED && r.alive && !r.capture.released) {
                 val started = runCatching { rec.startRecording(); rec.recordingState == AudioRecord.RECORDSTATE_RECORDING }
                     .getOrDefault(false)
-                if (started) return MicSource(rec)
+                if (started) return MicSource(rec.asWakeInput())
             }
             runCatching { rec?.release() }
             runCatching { Thread.sleep(150) }
@@ -568,23 +607,9 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         return null
     }
 
-    private class MicSource(private val rec: AudioRecord) : Source {
-        private var closed = false
-        override fun read(buf: ShortArray): Int {
-            var got = 0
-            while (got < buf.size) {
-                val n = rec.read(buf, got, buf.size - got)
-                if (n <= 0) return got
-                got += n
-            }
-            return got
-        }
-        @Synchronized override fun close() {
-            if (closed) return
-            closed = true
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
-        }
+    private class MicSource(private val input: WakeInput) : Source {
+        override fun read(buf: ShortArray) = input.read(buf)
+        override fun close() = input.close()
     }
 
     /** Plays a PCM file at real-time speed, then silence. For tests without a voice. */

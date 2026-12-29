@@ -1,0 +1,10 @@
+<resources>
+    <string name="picker_options">الخيارات</string>
+    <string name="picker_close">إغلاق قائمة الخيارات</string>
+    <string name="picker_live_disclosure">قد يتلقّى هذا المزوّد محتوى شاشتك والصوت الذي تشاركه أثناء الجلسة.</string>
+    <string name="picker_sign_in_error">لم يكتمل تسجيل الدخول. حاول مرة أخرى.</string>
+    <string name="picker_refresh_models">تم تسجيل الدخول. افتح الإعدادات لتحديث قائمة النماذج.</string>
+    <string name="picker_save_error">تعذّر حفظ المفتاح على هذا الهاتف. حاول مرة أخرى.</string>
+    <string name="picker_switch_settings">استخدم %1$s وافتح الإعدادات</string>
+    <string name="picker_switch_models">استخدم OpenRouter وتصفّح النماذج</string>
+</resources>

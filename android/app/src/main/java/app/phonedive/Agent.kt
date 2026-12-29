@@ -19,7 +19,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -41,14 +44,21 @@ class Agent(private val svc: AgentService) {
     private val chatGptAuth by lazy { ChatGptAuth(prefs) }
     private val skydiveAuth by lazy { SkydiveAuth(prefs) }
 
-    private var taskJob: Job? = null
+    private val tasks = TaskSlot(scope)
     private var turnJob: Deferred<End>? = null
     private var current: Task? = null
     private var reply: CompletableDeferred<String>? = null
+    private var awaitingConfirmation = false
+    private var spokenRequest = false
+    internal val voiceReplyAllowed: Boolean
+        get() = SessionRules.voiceReply(prefs.micMode, svc.allowHandsFree, spokenRequest, liveClient?.micStreaming)
+    private val continuous get() = SessionRules.autoListen(prefs.micMode, svc.allowHandsFree)
+    private val wakeMode get() = svc.allowHandsFree && prefs.micMode == "wake"
     private var lastScroll: String? = null
-    private var prefetch: Deferred<Observation>? = null
+    private var prefetch: Deferred<Observation?>? = null
     private var lastUserTouch = 0L
-    private var planner: Planner? = null
+    private var warmJob: Job? = null
+    private var liveGeneration = 0L
     var liveClient: LiveSession? = null
         private set
 
@@ -56,12 +66,11 @@ class Agent(private val svc: AgentService) {
     private var earlyOpenName: String? = null
     private var earlyOpenSince = 0L
     private var earlyOpened: String? = null
-    @Volatile private var taskRunning = false
     private var pausedTaskText: String? = null
     private var lastTaskSummary: String = ""
     private val conversation = ConversationMemory()
 
-    val busy get() = taskRunning && taskJob?.isActive == true
+    val busy get() = tasks.busy
     val waiting get() = reply != null
     var userArabic = svc.prefs.languageMode == "ar"
         private set
@@ -79,26 +88,33 @@ class Agent(private val svc: AgentService) {
         val isOpenAI = prefs.provider == "openai_realtime"
         if (!isSkydive && !isGemini && !isOpenAI) return false
 
+        stopLive()
+        val generation = liveGeneration
+        fun active() = svc.sessionOn && liveGeneration == generation
         val autoSleep = prefs.micMode != "live"
         val sleepAfterMs = prefs.followUpSeconds.coerceAtLeast(4) * 1000L
-        val onStateCb: (AgentState, String?) -> Unit = { st, det ->
+        val onStateCb: (AgentState, String?) -> Unit = state@{ st, det ->
+            if (!active()) return@state
             svc.overlay.state(st)
             if (det != null) svc.overlay.detail(det)
         }
-        val onUserCb: (String) -> Unit = { txt ->
+        val onUserCb: (String) -> Unit = user@{ txt ->
+            if (!active()) return@user
             if (Words.hasArabic(txt)) userArabic = true
             svc.overlay.userText(txt)
         }
-        val onAgentCb: (String) -> Unit = { txt ->
+        val onAgentCb: (String) -> Unit = answer@{ txt ->
+            if (!active()) return@answer
             svc.overlay.showAnswer(txt, anchorBounds = null, onFollowUp = { sendFollowUp(it) })
         }
-        val onRmsCb: (Float) -> Unit = { rms -> svc.overlay.level(rms) }
-        val onMicSleepCb: () -> Unit = {
-            if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
+        val onRmsCb: (Float) -> Unit = { rms -> if (active()) svc.overlay.level(rms) }
+        val onMicSleepCb: () -> Unit = sleep@{
+            if (!active()) return@sleep
+            if (wakeMode) svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
         }
-        val onErrCb: (String) -> Unit = { err ->
+        val onErrCb: (String) -> Unit = problem@{ err ->
+            if (!active()) return@problem
             AgentService.recordFault(providerDisplayName(), err)
-            svc.overlay.agentText(err, 6000)
             svc.overlay.state(AgentState.IDLE)
             if (prefs.micMode == "wake") svc.armWakeIfEnabled()
         }
@@ -108,15 +124,19 @@ class Agent(private val svc: AgentService) {
                 svc.overlay.agentText(uiRes.getString(R.string.skydive_sign_in_required), 4500)
                 return false
             }
-            stopLive()
-            liveClient = SkydiveClient(
+            lateinit var client: SkydiveClient
+            client = SkydiveClient(
                 svc = svc,
                 auth = skydiveAuth,
                 onState = onStateCb,
                 onAgentTranscript = onAgentCb,
                 onError = onErrCb,
-                onSessionEnded = { notice -> main.post { if (svc.sessionOn) svc.endSession("skydive ended", notice) } },
-            ).also { it.start() }
+                onSessionEnded = { notice ->
+                    main.post { if (svc.sessionOn && liveClient === client) svc.endSession("skydive ended", notice) }
+                },
+            )
+            liveClient = client
+            client.start()
             return true
         }
 
@@ -126,7 +146,6 @@ class Agent(private val svc: AgentService) {
                 svc.overlay.agentText(uiRes.getString(R.string.err_add_openai_key), 4500)
                 return false
             }
-            stopLive()
             liveClient = OpenAIRealtimeClient(
                 svc = svc,
                 apiKey = key,
@@ -141,7 +160,7 @@ class Agent(private val svc: AgentService) {
                 onMicSleep = onMicSleepCb,
                 onError = onErrCb,
                 conversationContext = { conversation.promptBlock() },
-                onTurnRecorded = conversation::record,
+                onTurnRecorded = { if (active()) conversation.record(it) },
             ).also { it.start() }
             return true
         }
@@ -151,7 +170,6 @@ class Agent(private val svc: AgentService) {
             svc.overlay.agentText(uiRes.getString(R.string.err_add_gemini_key), 4500)
             return false
         }
-        stopLive()
         liveClient = GeminiLiveClient(
             svc = svc,
             apiKey = key,
@@ -166,14 +184,16 @@ class Agent(private val svc: AgentService) {
             onMicSleep = onMicSleepCb,
             onError = onErrCb,
             conversationContext = { conversation.promptBlock() },
-            onTurnRecorded = conversation::record,
+            onTurnRecorded = { if (active()) conversation.record(it) },
         ).also { it.start() }
         return true
     }
 
     fun stopLive() {
-        liveClient?.close()
+        liveGeneration++
+        val closing = liveClient
         liveClient = null
+        closing?.close()
     }
 
     fun onScreenMutated() {
@@ -186,16 +206,19 @@ class Agent(private val svc: AgentService) {
 
     // ---- Voice, PTT, Touch & Pill Input ----
 
+    /** Only installed while the user has the activity open. Avoid capturing our own composer. */
+    var onVoiceRequest: (() -> Unit)? = null
+
     fun onSpeechStart() {
         if (!busy && reply == null) svc.overlay.state(AgentState.HEARING)
-        if (!busy && reply == null && prefetch == null) prefetch = scope.async { look(null, 1) }
+        if (onVoiceRequest == null && !busy && reply == null && prefetch == null) prefetch = scope.async { look(null, 1) }
     }
 
-    fun onSpeech(raw: String, final: Boolean, nearField: Boolean) {
+    fun onSpeech(raw: String, final: Boolean, nearField: Boolean, verified: Boolean = true) {
         val text = raw.trim()
         if (text.isEmpty()) return
         if (Words.isStop(text)) {
-            if (busy || reply != null) stopTask(spoken = true)
+            stopFromCommand()
             return
         }
         svc.overlay.userText(text)
@@ -206,7 +229,10 @@ class Agent(private val svc: AgentService) {
         }
         earlyOpenName = null
         earlyOpened = null
-        reply?.let { it.complete(text); return }
+        reply?.let {
+            if (SessionRules.mayAnswer(awaitingConfirmation, nearField, svc.voice.playbackActive, text, verified)) it.complete(text)
+            return
+        }
 
         val task = current
         if (busy && task != null) {
@@ -226,8 +252,9 @@ class Agent(private val svc: AgentService) {
             addWhileBusy(text)
             return
         }
+        onVoiceRequest?.invoke()
         log("heard (near=$nearField): $text")
-        handle(text)
+        handle(text, spoken = true)
     }
 
     /** Requests that wait for the end of the active task. */
@@ -308,7 +335,7 @@ class Agent(private val svc: AgentService) {
     fun onHiddenFromShare() { liveClient?.onHiddenFromShare() }
 
     /** Main entry point for spoken, typed, assistant, widget, and text-selection requests. */
-    fun handle(text: String) {
+    fun handle(text: String, spoken: Boolean = false, fromComposer: Boolean = false) {
         if (!svc.sessionOn) return
         userArabic = when (prefs.languageMode) {
             "ar" -> true
@@ -317,6 +344,18 @@ class Agent(private val svc: AgentService) {
         }
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        if (Words.isStop(trimmed)) {
+            stopFromCommand()
+            return
+        }
+        // A shared selection, widget or a new task must never approve a pending action.
+        // Free-form questions can still be answered using the editable composer.
+        reply?.let {
+            if (!awaitingConfirmation) it.complete(trimmed)
+            return
+        }
+        if (!busy) spokenRequest = spoken
+        AgentService.clearFault()
         svc.overlay.hideAnswer()
         svc.overlay.hideCommandBar()
 
@@ -370,7 +409,7 @@ class Agent(private val svc: AgentService) {
         }
 
         // 5. Full Multi-Action Streaming AI Task.
-        startTask(trimmed, Instant.leadingOpen(trimmed, svc.apps))
+        startTask(trimmed, Instant.leadingOpen(trimmed, svc.apps), fromComposer && !spoken)
     }
 
     private fun showLocalAnswer(ans: String) {
@@ -380,6 +419,10 @@ class Agent(private val svc: AgentService) {
     }
 
     fun pillTapped() {
+        if (svc.overlay.state == AgentState.ARMING) {
+            svc.endSession("cancel wake startup")
+            return
+        }
         if (svc.memory.isRecording) {
             val saved = svc.memory.stopRecording(save = true)
             svc.overlay.agentText(
@@ -394,28 +437,36 @@ class Agent(private val svc: AgentService) {
             stopTask(spoken = false)
             return
         }
-        if (prefs.micMode == "type") {
+        if (prefs.micMode == "type" || !svc.microphoneGranted) {
             svc.overlay.toggleCommandBar()
             return
         }
         if (liveClient != null) {
             val next = !(liveClient!!.micStreaming)
-            if (next) svc.wake.stop()
+            if (next) {
+                svc.requestVoice()
+                svc.wake.stop()
+            } else svc.muteContinuous()
             liveClient!!.setMicActive(next)
             if (!next && prefs.micMode == "wake") svc.armWakeIfEnabled()
             return
         }
         if (svc.voice.listening) {
+            svc.muteContinuous()
             svc.voice.stop()
             if (prefs.micMode == "wake") svc.armWakeIfEnabled() else svc.overlay.state(AgentState.IDLE)
         } else {
+            svc.requestVoice()
             svc.wake.stop()
             svc.voice.start(oneShot = prefs.micMode == "smart" || prefs.micMode == "wake")
-            svc.overlay.state(AgentState.LISTENING)
+            if (svc.voice.listening) svc.overlay.state(AgentState.LISTENING)
         }
     }
 
     fun pttDown() {
+        if (!svc.microphoneGranted || !SessionRules.voiceEnabled(prefs.micMode)) return
+        // A hardware hold authorizes this utterance only. Keep an existing hands-free
+        // session's prior mute setting, including when it was started by typing.
         svc.wake.stop()
         if (liveClient != null) {
             liveClient?.setMicActive(true, hold = true)
@@ -427,7 +478,7 @@ class Agent(private val svc: AgentService) {
             return
         }
         svc.voice.pttDown()
-        svc.overlay.state(AgentState.HEARING)
+        if (svc.voice.listening) svc.overlay.state(AgentState.HEARING)
     }
 
     fun pttUp() {
@@ -450,27 +501,51 @@ class Agent(private val svc: AgentService) {
         }
     }
 
-    fun confirmTapped(yes: Boolean) {
-        liveClient?.confirmTapped(yes)
-        reply?.complete(if (yes) "yes" else "no")
+    private fun stopFromCommand() {
+        if (wakeMode || liveClient != null) svc.endSession("stop command")
+        else if (busy || reply != null) stopTask(spoken = true)
+        else {
+            svc.muteContinuous()
+            svc.voice.stop()
+        }
+    }
+
+    private fun cancelRequest(reason: String) {
+        current = null
+        turnJob = null
+        val pending = reply
+        reply = null
+        awaitingConfirmation = false
+        spokenRequest = false
+        earlyOpenName = null
+        earlyOpened = null
+        tasks.cancel(reason)
+        pending?.cancel()
+        prefetch?.cancel()
+        prefetch = null
     }
 
     fun stopTask(spoken: Boolean) {
         val wasBusy = busy || reply != null
         clearQueue()
-        taskRunning = false
-        reply?.cancel(); reply = null
-        taskJob?.cancel(CancellationException("stop"))
+        cancelRequest("stop")
+        if (!svc.sessionOn) {
+            pausedTaskText = null
+            warmJob?.cancel()
+            warmJob = null
+        }
         liveClient?.stopPlayback()
         svc.voice.quiet()
         svc.overlay.hideConfirm()
         svc.overlay.clearMarks()
-        if (prefs.micMode == "wake" && svc.sessionOn) {
+        if (liveClient != null && svc.sessionOn) {
+            svc.endSession("stop live")
+        } else if (wakeMode && svc.sessionOn) {
             svc.voice.stop()
             svc.armWakeIfEnabled()
-        } else if (prefs.micMode == "live" && svc.sessionOn) {
+        } else if (continuous && svc.sessionOn) {
             if (!svc.voice.listening) svc.voice.start(oneShot = false)
-            svc.overlay.state(AgentState.LISTENING)
+            if (svc.voice.listening) svc.overlay.state(AgentState.LISTENING)
         } else {
             svc.overlay.state(restState())
         }
@@ -484,8 +559,17 @@ class Agent(private val svc: AgentService) {
     }
 
     fun warm() {
-        planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode)) }
+        warmJob?.cancel()
+        if (prefs.micMode == "wake") return
+        val planner = makePlanner() ?: return
+        val provider = prefs.provider
+        val language = prefs.languageMode
+        val yolo = prefs.yoloMode
+        warmJob = scope.launch(Dispatchers.IO) {
+            val prompt = Prompt.systemPrompt(provider, language, yolo)
+            ensureActive()
+            planner.warm(prompt)
+        }
     }
 
     private fun restState(): AgentState = when {
@@ -497,14 +581,14 @@ class Agent(private val svc: AgentService) {
     }
 
     private fun enterFollowUpIfSmart() {
-        if (liveClient != null) return
-        if (prefs.micMode == "live" && svc.sessionOn) {
+        if (!svc.sessionOn || liveClient != null) return
+        if (continuous && svc.sessionOn) {
             if (!svc.voice.listening) svc.voice.start(oneShot = false)
-            svc.overlay.state(AgentState.LISTENING)
-        } else if ((prefs.micMode == "smart" || prefs.micMode == "wake") && prefs.followUpSeconds > 0 && svc.sessionOn) {
+            if (svc.voice.listening) svc.overlay.state(AgentState.LISTENING)
+        } else if (prefs.micMode == "smart" && spokenRequest && prefs.followUpSeconds > 0) {
             svc.wake.stop()
             svc.voice.start(oneShot = true, followUpMs = prefs.followUpSeconds * 1000L)
-        } else if (prefs.micMode == "wake" && svc.sessionOn) {
+        } else if (wakeMode && svc.sessionOn) {
             svc.armWakeIfEnabled()
         } else {
             svc.overlay.state(restState())
@@ -514,7 +598,7 @@ class Agent(private val svc: AgentService) {
     private fun handleQuickCommand(qc: QuickCommand): Boolean {
         when (qc) {
             QuickCommand.Stop -> {
-                if (busy || reply != null) stopTask(spoken = true)
+                stopFromCommand()
                 return true
             }
             QuickCommand.Wait -> {
@@ -567,9 +651,7 @@ class Agent(private val svc: AgentService) {
             pausedTaskText = active.text
             lastTaskSummary = active.log.lastOrNull() ?: active.text
         }
-        taskRunning = false
-        reply?.cancel(); reply = null
-        taskJob?.cancel(CancellationException("pause"))
+        cancelRequest("pause")
         liveClient?.stopPlayback()
         svc.voice.quiet()
         svc.overlay.hideConfirm()
@@ -609,26 +691,24 @@ class Agent(private val svc: AgentService) {
     }
 
     private fun runQuickAction(confirmQuestion: String? = null, block: suspend () -> Outcome) {
-        taskJob?.cancel()
+        current = null
         prefetch?.cancel(); prefetch = null
-        taskRunning = true
-        taskJob = scope.launch {
+        tasks.launch {
             try {
-                if (confirmQuestion != null && !prefs.yoloMode) {
-                    val outcome = confirmWithUser(confirmQuestion)
-                    if (outcome != ConfirmOutcome.APPROVED) {
-                        svc.overlay.agentText(Prompt.declined(svc, userArabic), 1800)
-                        return@launch
-                    }
+                if (confirmQuestion != null && !prefs.yoloMode &&
+                    confirmWithUser(confirmQuestion) != ConfirmOutcome.APPROVED) {
+                    svc.overlay.agentText(Prompt.declined(svc, userArabic), 1800)
+                } else {
+                    svc.overlay.state(AgentState.ACTING)
+                    val out = block()
+                    lastTaskSummary = out.note
+                    log("quick action -> ${out.note}")
+                    if (!out.ok) svc.overlay.agentText(out.note, 2500)
                 }
-                svc.overlay.state(AgentState.ACTING)
-                val out = block()
-                lastTaskSummary = out.note
-                log("quick action -> ${out.note}")
-                if (!out.ok) svc.overlay.agentText(out.note, 2500)
             } finally {
-                taskRunning = false
+                tasks.finish(coroutineContext.job)
             }
+            ensureActive()
             svc.overlay.state(AgentState.DONE)
             delay(160)
             if (!busy && reply == null) enterFollowUpIfSmart()
@@ -680,10 +760,9 @@ class Agent(private val svc: AgentService) {
     // ---- Instant & Macro Execution ----
 
     private fun runInstant(lines: List<String>) {
-        taskJob?.cancel()
+        current = null
         prefetch?.cancel(); prefetch = null
-        taskRunning = true
-        taskJob = scope.launch {
+        tasks.launch {
             try {
                 val t0 = SystemClock.uptimeMillis()
                 val obs = svc.screen.tree()
@@ -692,13 +771,15 @@ class Agent(private val svc: AgentService) {
                     val cmd = Grammar.parse(line) ?: continue
                     if (cmd.verb == "scroll") lastScroll = cmd.raw
                     if (cmd.verb == "clear") { svc.overlay.clearMarks(); continue }
+                    svc.overlay.detail(ActionLabel.step(svc, cmd, obs))
                     val out = svc.executor.run(cmd, obs)
                     log("instant ${cmd.raw} -> ${out.note} in ${SystemClock.uptimeMillis() - t0} ms")
                     if (!out.ok) svc.overlay.agentText(out.note, 2500)
                 }
             } finally {
-                taskRunning = false
+                tasks.finish(coroutineContext.job)
             }
+            ensureActive()
             svc.overlay.state(AgentState.DONE)
             delay(160)
             if (!busy && reply == null) enterFollowUpIfSmart()
@@ -707,9 +788,8 @@ class Agent(private val svc: AgentService) {
 
     /** Replays a learned SkillMacro semantically (0 LLM calls). Falls back to LLM if UI drifted. */
     private fun runMacro(macro: SkillMacro, originalRequest: String) {
-        taskJob?.cancel()
-        taskRunning = true
-        taskJob = scope.launch {
+        current = null
+        tasks.launch {
             var completed = false
             try {
                 val t0 = SystemClock.uptimeMillis()
@@ -738,24 +818,26 @@ class Agent(private val svc: AgentService) {
                     }
                     if (cmd == null) {
                         log("macro step $idx drifted — handing off to AI planner")
-                        taskRunning = false
+                        tasks.finish(coroutineContext.job)
                         startTask(originalRequest, null)
                         return@launch
                     }
                     if (!prefs.yoloMode) {
                         Safety.risk(cmd, obs, svc)?.let { label ->
-                            val decision = confirmWithUser(Prompt.riskyTap(svc, userArabic, label))
-                            if (decision != ConfirmOutcome.APPROVED) {
-                                taskRunning = false
-                                if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
+                            val decision = confirmWithUser(Prompt.riskyTap(svc, userArabic, label), ActionLabel.target(cmd, obs))
+                            if (decision != ConfirmOutcome.APPROVED || !svc.stillMatchesApproval(cmd, obs, label)) {
+                                tasks.finish(coroutineContext.job)
+                                if (wakeMode && svc.sessionOn) svc.armWakeIfEnabled() else svc.overlay.state(restState())
                                 return@launch
                             }
                         }
                     }
+                    svc.overlay.state(AgentState.ACTING)
+                    svc.overlay.detail(ActionLabel.step(svc, cmd, obs))
                     val out = svc.executor.run(cmd, obs, allowSensitive = prefs.yoloMode)
                     if (!out.ok) {
                         log("macro step $idx failed (${out.note}) — handing off to AI planner")
-                        taskRunning = false
+                        tasks.finish(coroutineContext.job)
                         startTask(originalRequest, null)
                         return@launch
                     }
@@ -765,16 +847,17 @@ class Agent(private val svc: AgentService) {
                 log("macro '${macro.name}' succeeded in ${SystemClock.uptimeMillis() - t0} ms (0 LLM calls)")
                 completed = true
             } finally {
-                taskRunning = false
+                tasks.finish(coroutineContext.job)
             }
+            ensureActive()
             if (completed) {
                 svc.overlay.state(AgentState.DONE)
                 startNextInQueue(ok = true, showsAnswer = false)
                 delay(160)
                 if (!busy && reply == null) enterFollowUpIfSmart()
-            } else if (prefs.micMode == "wake" && svc.sessionOn) {
+            } else if (wakeMode && svc.sessionOn) {
                 svc.armWakeIfEnabled()
-            } else if (prefs.micMode == "live" && svc.sessionOn && !svc.voice.listening) {
+            } else if (continuous && svc.sessionOn && !svc.voice.listening) {
                 svc.voice.start(oneShot = false)
             } else {
                 svc.overlay.state(restState())
@@ -784,7 +867,7 @@ class Agent(private val svc: AgentService) {
 
     // ---- Streaming Multi-Action Task Loop ----
 
-    private fun startTask(text: String, openFirst: String? = null) {
+    private fun startTask(text: String, openFirst: String? = null, fromComposer: Boolean = false) {
         val p = makePlanner() ?: run {
             val hint = when (prefs.provider) {
                 "chatgpt" -> uiRes.getString(R.string.err_signin_chatgpt)
@@ -793,16 +876,14 @@ class Agent(private val svc: AgentService) {
                 else -> uiRes.getString(R.string.err_add_deepseek_key)
             }
             svc.overlay.agentText(hint, 4500)
-            if (prefs.micMode == "wake" && svc.sessionOn) svc.armWakeIfEnabled()
+            if (wakeMode && svc.sessionOn) svc.armWakeIfEnabled()
             return
         }
-        taskJob?.cancel()
-        planner = p
+        val session = svc.sessionId
         val task = Task(UUID.randomUUID().toString(), text)
         current = task
-        taskRunning = true
-        log("task ${task.id.take(8)} via ${p.name}: $text")
-        taskJob = scope.launch {
+        log("task ${task.id.take(8)} via ${p.name}")
+        tasks.launch {
             val started = SystemClock.uptimeMillis()
             var turn = 0
             var noProgressTurns = 0
@@ -812,7 +893,9 @@ class Agent(private val svc: AgentService) {
                 if (openFirst != null) {
                     svc.overlay.state(AgentState.ACTING)
                     val cmd = Grammar.parse("open ${Observation.quote(openFirst)}")!!
-                    val out = svc.executor.run(cmd, svc.screen.tree())
+                    val obs = withContext(Dispatchers.IO) { svc.screen.tree() }
+                    svc.overlay.detail(ActionLabel.step(svc, cmd, obs))
+                    val out = svc.executor.run(cmd, obs)
                     task.log += "${cmd.raw} -> ${out.note}"
                     if (out.ok) task.trace += MacroStep(pkg = "", verb = "open", text = openFirst)
                     prefetch?.cancel(); prefetch = null
@@ -828,7 +911,7 @@ class Agent(private val svc: AgentService) {
                     val prevAddedSize = task.added.size
                     val prevExtra = task.extraContext
                     val end = supervisorScope {
-                        val job = async { runTurn(task, turn) }
+                        val job = async { runTurn(task, turn, p) }
                         turnJob = job
                         try { job.await() } catch (e: CancellationException) {
                             if (!isActive) throw e
@@ -855,50 +938,48 @@ class Agent(private val svc: AgentService) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log("task failed: ${e.message}")
+                ensureActive()
+                log("task failed: ${e.javaClass.simpleName}")
                 val msg = e.message ?: e.javaClass.simpleName
-                AgentService.recordFault(providerDisplayName(), msg)
-                svc.overlay.agentText(Prompt.problem(svc, userArabic, msg), 8000)
+                val draft = if (fromComposer && openFirst == null) task.retryDraft(text) else null
+                AgentService.recordFault(providerDisplayName(), msg, draft)
             } finally {
-                // Mark NOT busy BEFORE updating pill or re-arming WakeWord (fixes pill stuck on WAITING & WakeWord not re-arming!).
-                if (current === task) current = null
-                taskRunning = false
-                svc.overlay.hideConfirm()
-                if (finished) {
-                    svc.overlay.state(AgentState.DONE)
-                    main.postDelayed({
-                        if (!busy && reply == null) {
-                            enterFollowUpIfSmart()
-                        }
-                    }, 160)
-                } else if (svc.sessionOn && (prefs.micMode == "live" || (prefs.micMode == "smart" && prefs.followUpSeconds > 0))) {
-                    // Seamless mic continuity: keep Hands-Free listening or open Smart follow-up even after ignored background noise.
-                    main.postDelayed({
-                        if (!busy && reply == null) enterFollowUpIfSmart()
-                    }, 160)
-                } else {
-                    if (prefs.micMode == "wake" && svc.sessionOn) {
-                        svc.voice.stop()
-                        svc.armWakeIfEnabled()
-                    } else if (prefs.micMode == "live" && svc.sessionOn) {
-                        if (!svc.voice.listening) svc.voice.start(oneShot = false)
-                        svc.overlay.state(AgentState.LISTENING)
-                    } else {
-                        svc.overlay.state(restState())
-                    }
-                }
-                val outcomeSummary = task.log.takeLast(3).joinToString("; ")
-                if (!ignored && (outcomeSummary.isNotBlank() || !task.lastAgentMessage.isNullOrBlank())) {
-                    conversation.record(ConversationTurn(
-                        userText = task.text,
-                        app = task.lastApp,
-                        summary = outcomeSummary,
-                        agentMessage = task.lastAgentMessage,
-                    ))
-                }
                 scope.launch(Dispatchers.IO) { p.end(task.id) }
-                // A stopped or paused task is cancelled. It does not start the queue.
-                if (isActive) startNextInQueue(ok = finished || ignored, showsAnswer = !task.lastAgentMessage.isNullOrBlank())
+                // An old network call can unwind after Stop or after another request already owns the UI.
+                val completed = coroutineContext.job
+                if (current === task && session == svc.sessionId && tasks.finish(completed)) {
+                    current = null
+                    if (finished || (svc.sessionOn && (continuous ||
+                            (prefs.micMode == "smart" && spokenRequest && prefs.followUpSeconds > 0)))) {
+                        if (finished) svc.overlay.state(AgentState.DONE)
+                        main.postDelayed({
+                            if (svc.sessionOn && session == svc.sessionId && tasks.owns(completed) && !busy && reply == null) {
+                                enterFollowUpIfSmart()
+                            }
+                        }, 160)
+                    } else {
+                        if (wakeMode && svc.sessionOn) {
+                            svc.voice.stop()
+                            svc.armWakeIfEnabled()
+                        } else if (continuous && svc.sessionOn) {
+                            if (!svc.voice.listening) svc.voice.start(oneShot = false)
+                            if (svc.voice.listening) svc.overlay.state(AgentState.LISTENING)
+                        } else {
+                            svc.overlay.state(restState())
+                        }
+                    }
+                    val outcomeSummary = task.log.takeLast(3).joinToString("; ")
+                    if (!ignored && (outcomeSummary.isNotBlank() || !task.lastAgentMessage.isNullOrBlank())) {
+                        conversation.record(ConversationTurn(
+                            userText = task.text,
+                            app = task.lastApp,
+                            summary = outcomeSummary,
+                            agentMessage = task.lastAgentMessage,
+                        ))
+                    }
+                    // A stopped or paused task is cancelled. It does not start the queue.
+                    if (isActive) startNextInQueue(ok = finished || ignored, showsAnswer = !task.lastAgentMessage.isNullOrBlank())
+                }
                 log("task ${task.id.take(8)} ended (finished=$finished, ignored=$ignored) after $turn turns in ${SystemClock.uptimeMillis() - started} ms")
             }
         }
@@ -921,8 +1002,10 @@ class Agent(private val svc: AgentService) {
     }
 
     /** Captures element table + crisp 960px Q78 screenshot (with Set-of-Marks when labels are sparse or stuck). */
-    private suspend fun look(task: Task?, n: Int): Observation {
-        val obs = svc.screen.tree()
+    private suspend fun look(task: Task?, n: Int): Observation? {
+        // Window and node reads can block on another process. Keep Stop and focus events responsive.
+        val obs = withContext(Dispatchers.IO) { svc.screen.tree().forTurn() }
+        if (obs.windowSerial != svc.windowSerial) return null
         val wantImage = when (prefs.screenshots) {
             "always" -> true
             "never" -> false
@@ -935,24 +1018,24 @@ class Agent(private val svc: AgentService) {
             obs.image = svc.screen.captureClean(maxDim = 960, quality = 78, somFor = if (useSom) obs else null)
             obs.somAnnotated = useSom && obs.image != null
         }
-        return obs
+        return obs.takeIf { it.windowSerial == svc.windowSerial }
     }
 
-    private suspend fun runTurn(task: Task, n: Int): End = coroutineScope {
-        val p = planner ?: return@coroutineScope End.STOPPED
+    private suspend fun runTurn(task: Task, n: Int, p: Planner): End = coroutineScope {
         val t0 = SystemClock.uptimeMillis()
         svc.overlay.state(AgentState.THINKING)
+        svc.overlay.detail(uiRes.getString(R.string.step_read_screen))
         val ready = prefetch?.takeIf { n == 1 }
         prefetch = null
-        var obs = ready?.let { runCatching { it.await() }.getOrNull() }
+        var obs = ready?.let { runCatching { it.awaitOwned() }.getOrNull() }
+        ensureActive()
         if (obs != null && (obs.windowSerial != svc.windowSerial || t0 - obs.takenAt > 4500)) obs = null
         if (obs != null && obs.image != null && prefs.screenshots == "auto" && obs.labelled >= 6 &&
             !Prompt.isVisualApp(obs.pkg, obs.app) &&
             !Prompt.drawing(task.text) && !Prompt.visual(task.text)) { obs.image = null; obs.somAnnotated = false }
-        if (obs == null) obs = look(task, n)
-        task.lookNext = false
+        if (obs == null) obs = look(task, n) ?: return@coroutineScope End.CONTINUE
+        svc.overlay.detail(uiRes.getString(R.string.mojo_wait_provider, providerDisplayName()))
         if (obs.app.isNotBlank()) task.lastApp = obs.app
-        val appNote = svc.memory.noteFor(obs.pkg, obs.app)
         val useThinking = AdaptiveThinking.shouldThink(
             mode = prefs.thinkingMode,
             turnNumber = n,
@@ -965,10 +1048,28 @@ class Agent(private val svc: AgentService) {
 
         val lines = Channel<String>(Channel.UNLIMITED)
         var tFirstText = 0L
+        // A user can steer or cancel while we format a large accessibility tree.
+        val snapshot = task.promptSnapshot()
+        val provider = prefs.provider
+        val language = prefs.languageMode
+        val yolo = prefs.yoloMode
+        val request = withContext(Dispatchers.Default) {
+            val appNote = svc.memory.noteFor(obs.pkg, obs.app)
+            Turn(snapshot.id, Prompt.systemPrompt(provider, language, yolo),
+                Prompt.turn(snapshot, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)
+        }
+        ensureActive()
+        val serial = obs.windowSerial
+        if (svc.windowSerial != serial) return@coroutineScope End.CONTINUE
+        task.lookNext = false
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
+                if (svc.windowSerial != serial) {
+                    lines.close()
+                    return@launch
+                }
+                p.stream(request) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -986,10 +1087,9 @@ class Agent(private val svc: AgentService) {
         var drewInTurn = false
         var informed = false
         var tFirstAct = 0L
-        val serial = svc.windowSerial
         var previousBatchCmd: Cmd? = null
         var current: Observation = obs
-        val voiceRequired = prefs.micMode == "live" && svc.voice.listening
+        val voiceRequired = continuous && svc.voice.listening
         try {
             for (line in lines) {
                 val cmd = Grammar.parse(line)
@@ -1014,10 +1114,10 @@ class Agent(private val svc: AgentService) {
                 val isDraw = cmd.verb in Cmd.DRAWING
                 // Live window-mutation guard: if window shifted mid-batch before a UI tap, stop and re-observe!
                 // For continuous canvas drawing (`stroke`/`circle`), only abort if the foreground app package actually changed.
-                if (acted > 0 && cmd.mutating && svc.windowSerial != serial) {
-                    val sameCanvasApp = isDraw && svc.rootInActiveWindow?.packageName?.toString() == obs.pkg
+                if (cmd.mutating && svc.windowSerial != serial) {
+                    val sameCanvasApp = acted > 0 && isDraw && svc.rootInActiveWindow?.packageName?.toString() == obs.pkg
                     if (!sameCanvasApp) {
-                        log("window mutated mid-batch -> re-observing before ${cmd.raw}")
+                        log("window changed before ${cmd.verb}, refreshing")
                         break
                     }
                 }
@@ -1083,13 +1183,13 @@ class Agent(private val svc: AgentService) {
             }
             "look" -> { task.lookNext = true; return End.CONTINUE }
             "read_notifs" -> {
-                val data = if (prefs.phoneBrainEnabled) PhoneBrain.formatNotifications(12) else "(Phone Brain disabled in PhoneDive settings)"
+                val data = if (prefs.phoneBrainEnabled) PhoneBrain.formatNotifications(12) else "(Phone Brain disabled in Hey Mojo settings)"
                 task.extraContext = "Recent notifications:\n$data"
                 task.log += "read_notifs -> loaded"
                 return End.CONTINUE
             }
             "read_clip" -> {
-                val data = if (prefs.phoneBrainEnabled) PhoneBrain.readClipboard(svc) else "(Phone Brain disabled in PhoneDive settings)"
+                val data = if (prefs.phoneBrainEnabled) PhoneBrain.readClipboard(svc) else "(Phone Brain disabled in Hey Mojo settings)"
                 task.extraContext = "Clipboard:\n$data"
                 task.log += "read_clip -> loaded"
                 return End.CONTINUE
@@ -1186,8 +1286,12 @@ class Agent(private val svc: AgentService) {
         if (!prefs.yoloMode) {
             Safety.risk(cmd, obs, svc)?.let { label ->
                 val q = if (label.startsWith("!")) Prompt.confirmQuestion(svc, arabic, label.drop(1)) else Prompt.riskyTap(svc, arabic, label)
-                when (val outcome = confirmWithUser(q)) {
+                when (val outcome = confirmWithUser(q, ActionLabel.target(cmd, obs))) {
                     is ConfirmOutcome.APPROVED -> {
+                        if (!svc.stillMatchesApproval(cmd, obs, label)) {
+                            svc.overlay.agentText(uiRes.getString(R.string.mojo_target_changed), 3500)
+                            return End.STOPPED
+                        }
                         task.log += "safety check for ${Observation.quote(label)} -> approved"
                         allowSensitive = true
                     }
@@ -1205,7 +1309,7 @@ class Agent(private val svc: AgentService) {
             }
         }
         svc.overlay.state(AgentState.ACTING)
-        svc.overlay.detail(step(cmd, obs))
+        svc.overlay.detail(ActionLabel.step(svc, cmd, obs))
         if (cmd.verb == "scroll") lastScroll = cmd.raw
         val out = svc.executor.run(cmd, obs, allowSensitive = allowSensitive)
         task.log += "${cmd.raw} -> ${out.note}"
@@ -1224,71 +1328,50 @@ class Agent(private val svc: AgentService) {
         return if (out.ok) null else End.CONTINUE
     }
 
-    private fun step(cmd: Cmd, obs: Observation): String? {
-        val res = uiRes
-        val what = cmd.ref?.let { obs.element(it)?.label }?.takeIf { it.isNotBlank() } ?: cmd.text
-        val verb = when (cmd.verb) {
-            "tap", "double" -> res.getString(R.string.step_tap)
-            "long" -> res.getString(R.string.step_hold)
-            "drag" -> res.getString(R.string.step_drag)
-            "type", "type_enter" -> res.getString(R.string.step_type)
-            "replace" -> res.getString(R.string.step_replace)
-            "search", "appsearch" -> res.getString(R.string.step_search)
-            "scroll", "scroll_until" -> res.getString(R.string.step_scroll)
-            "wait_for" -> res.getString(R.string.step_wait)
-            "swipe" -> res.getString(R.string.step_swipe)
-            "stroke", "circle" -> res.getString(R.string.step_draw)
-            "open", "settings", "default" -> res.getString(R.string.step_open)
-            "maps", "navigate" -> res.getString(R.string.step_maps)
-            "yt" -> res.getString(R.string.step_youtube)
-            "playstore" -> res.getString(R.string.step_store)
-            "whatsapp" -> res.getString(R.string.step_whatsapp)
-            "sms" -> res.getString(R.string.step_sms)
-            "mail" -> res.getString(R.string.step_email)
-            "call" -> res.getString(R.string.step_call)
-            "volume" -> res.getString(R.string.step_volume)
-            "set_clip" -> res.getString(R.string.step_copy)
-            "hide_keyboard" -> return res.getString(R.string.step_hide_keyboard)
-            "timer" -> res.getString(R.string.step_timer)
-            "alarm" -> res.getString(R.string.step_alarm)
-            "back" -> return res.getString(R.string.step_back)
-            "enter" -> return res.getString(R.string.step_enter)
-            "home" -> return res.getString(R.string.step_home)
-            else -> return null
-        }
-        return what?.let { res.getString(R.string.step_with_target_fmt, verb, it.take(16)) } ?: verb
-    }
-
     private sealed interface ConfirmOutcome {
         data object APPROVED : ConfirmOutcome
         data object DECLINED : ConfirmOutcome
         data class STEERED(val text: String) : ConfirmOutcome
     }
 
-    private suspend fun askUser(question: String, confirm: Boolean): String? {
+    private suspend fun askUser(question: String, confirm: Boolean, target: String? = null): String? {
         svc.overlay.state(AgentState.WAITING)
         val box = CompletableDeferred<String>()
         reply = box
-        if (confirm) svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic), autoProceedSec = 0)
-        else svc.overlay.agentText(question, 30000)
+        awaitingConfirmation = confirm
+        if (confirm) {
+            svc.overlay.showConfirm(question, Prompt.yes(svc, userArabic), Prompt.no(svc, userArabic),
+                target = target, owner = box) { yes ->
+                if (reply === box) box.complete(if (yes) "yes" else "no")
+            }
+        } else svc.overlay.agentText(question, 30000)
         svc.wake.stop()
         try {
             svc.voice.say(question) {
-                if (reply === box && prefs.micMode != "type") svc.voice.start(oneShot = false)
+                scope.launch {
+                    // Wait for the actual playback guard, including its tail. Stop or an answer
+                    // during speech must never reopen the mic on behalf of an old question.
+                    while (reply === box && svc.sessionOn && voiceReplyAllowed && svc.voice.playbackActive) delay(40)
+                    // Voice.say pauses the recognizer but keeps the hands-free listening preference.
+                    if (reply === box && !box.isCompleted && svc.sessionOn && voiceReplyAllowed) {
+                        svc.voice.start(oneShot = false)
+                    }
+                }
             }
             return withTimeoutOrNull(45_000L) { box.await() }
         } finally {
             if (reply === box) {
                 reply = null
-                if (prefs.micMode != "live") svc.voice.stop()
-                svc.overlay.hideConfirm()
+                awaitingConfirmation = false
+                if (!continuous) svc.voice.stop()
+                svc.overlay.hideConfirm(box)
             }
         }
     }
 
-    private suspend fun confirmWithUser(question: String): ConfirmOutcome {
-        val answer = askUser(question, confirm = true) ?: return ConfirmOutcome.DECLINED
-        return when (Words.yesNo(answer)) {
+    private suspend fun confirmWithUser(question: String, target: String? = null): ConfirmOutcome {
+        val answer = askUser(question, confirm = true, target = target) ?: return ConfirmOutcome.DECLINED
+        return when (Words.strictSpokenConfirm(answer)) {
             true -> ConfirmOutcome.APPROVED
             false -> ConfirmOutcome.DECLINED
             null -> ConfirmOutcome.STEERED(answer) // e.g. "كم سعرها؟" or "لا، اختار غيرها" -> continues hands-free!

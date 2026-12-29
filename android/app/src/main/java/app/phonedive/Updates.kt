@@ -1,21 +1,8 @@
 package app.phonedive
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.Request
-
-/** Finds out if GitHub has a newer APK. It sends nothing about the user or the phone. */
+/** This local fork must never offer an upstream binary as an in-place Hey Mojo update. */
 object Updates {
-    const val APK_URL = "https://github.com/tamtom/phonedive/releases/latest/download/PhoneDive.apk"
-    const val CHECK_EVERY_MS = 12 * 60 * 60_000L
-    private const val LATEST_URL = "https://github.com/tamtom/phonedive/releases/latest"
-
-    /** The newest version, such as "1.0.5", or null without an answer. GitHub redirects this address to the newest tag. */
-    suspend fun latest(): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            Http.auth.newCall(Request.Builder().url(LATEST_URL).head().build()).execute().use { versionIn(it.header("location")) }
-        }.getOrNull()
-    }
+    const val UPSTREAM = "https://github.com/tamtom/phonedive"
 
     fun versionIn(location: String?): String? = location?.let { Regex("/releases/tag/v(\\d+(?:\\.\\d+)*)$").find(it)?.groupValues?.get(1) }
 

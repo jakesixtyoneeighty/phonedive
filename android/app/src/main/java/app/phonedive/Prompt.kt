@@ -15,6 +15,21 @@ class Task(val id: String, var text: String) {
     var extraContext: String? = null
     var lastAgentMessage: String? = null
     var lastApp: String = ""
+
+    /** A failed first connection may offer the original home draft. Never replay partial work. */
+    internal fun retryDraft(homeInput: String?): String? = homeInput?.takeIf {
+        it == text && log.isEmpty() && attempted.isEmpty() && added.isEmpty() &&
+            !approved && lastAgentMessage == null
+    }
+
+    /** Snapshot only the fields read by Prompt.turn. Approval and execution state stay on main. */
+    internal fun promptSnapshot() = Task(id, text).also { snapshot ->
+        snapshot.added.addAll(added)
+        snapshot.log.addAll(log.takeLast(20))
+        snapshot.notes.addAll(notes)
+        snapshot.stuck = stuck
+        snapshot.extraContext = extraContext
+    }
 }
 
 object Prompt {
@@ -87,8 +102,6 @@ object Prompt {
         Strings.of(ctx, arabic).getString(R.string.prompt_cancelled)
     fun tookOver(ctx: Context, arabic: Boolean): String =
         Strings.of(ctx, arabic).getString(R.string.prompt_paused)
-    fun problem(ctx: Context, arabic: Boolean, msg: String): String =
-        Strings.of(ctx, arabic).getString(R.string.prompt_error_fmt, msg)
     fun yes(ctx: Context, arabic: Boolean): String =
         Strings.of(ctx, arabic).getString(R.string.prompt_yes)
     fun no(ctx: Context, arabic: Boolean): String =

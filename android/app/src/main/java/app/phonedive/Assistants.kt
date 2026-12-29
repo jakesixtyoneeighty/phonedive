@@ -85,9 +85,8 @@ object Assistants {
         activate(prefs, provider)
     }
 
-    /** Live voice models have no push-to-talk mode, so Smart becomes Hands-Free. */
+    /** Switching provider must never opt someone into an open microphone. */
     fun activate(prefs: Prefs, provider: String) {
         prefs.provider = provider
-        if (provider(provider).live && prefs.micMode == "smart") prefs.micMode = "live"
     }
 }

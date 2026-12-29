@@ -1,0 +1,12 @@
+<resources>
+    <!-- Native windows, launcher, splash and RemoteViews. Kept in sync with MojoPalette by test. -->
+    <color name="mojo_canvas">#0D0D0D</color>
+    <color name="mojo_sheet">#191919</color>
+    <color name="mojo_field">#242424</color>
+    <color name="mojo_line">#353535</color>
+    <color name="mojo_paper">#F5F4F1</color>
+    <color name="mojo_secondary">#BDBDBD</color>
+    <color name="mojo_signal">#D50D13</color>
+    <color name="mojo_fill">#AC0C11</color>
+    <color name="mojo_alert">#FF777A</color>
+</resources>

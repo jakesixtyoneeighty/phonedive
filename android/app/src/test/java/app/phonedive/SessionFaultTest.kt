@@ -6,6 +6,30 @@ import org.junit.Test
 
 class SessionFaultTest {
     @Test
+    fun providerFailuresOnlySupplyLocalizedRecoveryMessages() {
+        val fault = SessionFault.classify("Claude", "Failed to connect to /127.0.0.1:1")
+        assertEquals(R.string.fault_pd64_title to R.string.fault_pd64_steps, fault.messageIds)
+        val limit = SessionFault.classify("DeepSeek", "429 too many requests")
+        assertEquals(R.string.fault_pd65_title to R.string.fault_pd65_steps, limit.messageIds)
+    }
+
+    @Test
+    fun onlyUnchangedUnexecutedComposerInputCanReturnForReview() {
+        val task = Task("test", "Soundcheck")
+        assertEquals("Soundcheck", task.retryDraft("Soundcheck"))
+        assertNull(task.retryDraft(null))
+        assertNull(task.retryDraft("Older draft"))
+        task.attempted.add(1 to "tap")
+        assertNull(task.retryDraft("Soundcheck"))
+        task.attempted.clear()
+        task.log.add("opened Notes")
+        assertNull(task.retryDraft("Soundcheck"))
+        task.log.clear()
+        task.approved = true
+        assertNull(task.retryDraft("Soundcheck"))
+    }
+
+    @Test
     fun classifiesSessionErrorsIntoCodedActionableFaults() {
         val usage = SessionFault.classify(
             "ChatGPT",

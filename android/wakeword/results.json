@@ -1,0 +1,451 @@
+{
+  "startup_tune": [
+    {
+      "command_hits": 0,
+      "false_triggers": 0,
+      "first_word": {
+        "clipped_over_80_ms": 0,
+        "clipped_up_to_80_ms": 0,
+        "complete": 0,
+        "lost": 0
+      },
+      "hits": 0,
+      "lead_ms": 0,
+      "misses": 62,
+      "negative_clips": 279,
+      "p90_lag_ms": null,
+      "silence_frames": 0
+    },
+    {
+      "command_hits": 30,
+      "false_triggers": 2,
+      "first_word": {
+        "clipped_over_80_ms": 3,
+        "clipped_up_to_80_ms": 12,
+        "complete": 15,
+        "lost": 0
+      },
+      "hits": 59,
+      "lead_ms": 0,
+      "misses": 3,
+      "negative_clips": 279,
+      "p90_lag_ms": 94.03,
+      "silence_frames": 16
+    },
+    {
+      "command_hits": 0,
+      "false_triggers": 0,
+      "first_word": {
+        "clipped_over_80_ms": 0,
+        "clipped_up_to_80_ms": 0,
+        "complete": 0,
+        "lost": 0
+      },
+      "hits": 6,
+      "lead_ms": 240,
+      "misses": 56,
+      "negative_clips": 279,
+      "p90_lag_ms": 210.66,
+      "silence_frames": 0
+    },
+    {
+      "command_hits": 30,
+      "false_triggers": 2,
+      "first_word": {
+        "clipped_over_80_ms": 3,
+        "clipped_up_to_80_ms": 12,
+        "complete": 15,
+        "lost": 0
+      },
+      "hits": 59,
+      "lead_ms": 240,
+      "misses": 3,
+      "negative_clips": 279,
+      "p90_lag_ms": 94.03,
+      "silence_frames": 16
+    },
+    {
+      "command_hits": 26,
+      "false_triggers": 0,
+      "first_word": {
+        "clipped_over_80_ms": 8,
+        "clipped_up_to_80_ms": 9,
+        "complete": 9,
+        "lost": 0
+      },
+      "hits": 55,
+      "lead_ms": 640,
+      "misses": 7,
+      "negative_clips": 279,
+      "p90_lag_ms": 134.09,
+      "silence_frames": 0
+    },
+    {
+      "command_hits": 30,
+      "false_triggers": 2,
+      "first_word": {
+        "clipped_over_80_ms": 3,
+        "clipped_up_to_80_ms": 12,
+        "complete": 15,
+        "lost": 0
+      },
+      "hits": 59,
+      "lead_ms": 640,
+      "misses": 3,
+      "negative_clips": 279,
+      "p90_lag_ms": 94.03,
+      "silence_frames": 16
+    }
+  ],
+  "test": {
+    "background": {
+      "nasa": {
+        "false_triggers": 0,
+        "peak": 0.1750497,
+        "seconds": 1740.0
+      },
+      "test-clean": {
+        "false_triggers": 0,
+        "peak": 0.0952758,
+        "seconds": 7200.0
+      },
+      "test-other": {
+        "false_triggers": 1,
+        "peak": 0.9982414,
+        "seconds": 5918.32
+      }
+    },
+    "background_false_triggers": 1,
+    "background_hours": 4.127311,
+    "command_hits_by_first_word": {
+      "clipped_over_80_ms": 9,
+      "clipped_up_to_80_ms": 37,
+      "complete": 61,
+      "lost": 0
+    },
+    "continuous_command_lag_ms": {
+      "max": 151.81,
+      "min": -202.69,
+      "p50": 37.44,
+      "p90": 107.7,
+      "p95": 131.45
+    },
+    "cooldown_ms": 1280,
+    "duplicate_hits": 0,
+    "end_to_first_hit_ms": {
+      "max": 151.81,
+      "min": -249.69,
+      "p50": -8.41,
+      "p90": 93.48,
+      "p95": 107.64
+    },
+    "false_per_hour": 0.242288,
+    "first_word_onset_to_hit_ms": {
+      "max": 130.5,
+      "min": -334.44,
+      "p50": -16.25,
+      "p90": 72.5,
+      "p95": 93.15
+    },
+    "hits_outside_target": 4,
+    "missed": 44,
+    "negative_peak": {
+      "max": 0.9990315,
+      "min": 1.64e-05,
+      "p50": 0.0011468,
+      "p90": 0.1368216,
+      "p95": 0.3765539
+    },
+    "positive_hits": 214,
+    "positive_peak": {
+      "max": 0.9999918,
+      "min": 0.0043882,
+      "p50": 0.9999256,
+      "p90": 0.999984,
+      "p95": 0.9999879
+    },
+    "positives": {
+      "all": {
+        "hits": 214,
+        "misses": 44
+      },
+      "clean": {
+        "hits": 77,
+        "misses": 9
+      },
+      "command": {
+        "hits": 107,
+        "misses": 22
+      },
+      "gb": {
+        "hits": 92,
+        "misses": 22
+      },
+      "room": {
+        "hits": 71,
+        "misses": 15
+      },
+      "speech": {
+        "hits": 66,
+        "misses": 20
+      },
+      "us": {
+        "hits": 122,
+        "misses": 22
+      },
+      "wake": {
+        "hits": 107,
+        "misses": 22
+      }
+    },
+    "sha256": "1f291af0d917347ae4e550fd597f2ebdd0181bfa1663fb68522bdaa90f3db112",
+    "silence_frames": 16,
+    "speakers": 43,
+    "split": "test",
+    "synthetic_negatives": {
+      "Hey Google!": {
+        "clips": 129,
+        "false_triggers": 0
+      },
+      "Hey Jarvis!": {
+        "clips": 129,
+        "false_triggers": 0
+      },
+      "Hey Joe!": {
+        "clips": 129,
+        "false_triggers": 1
+      },
+      "Hey Moto!": {
+        "clips": 129,
+        "false_triggers": 4
+      },
+      "Mojo!": {
+        "clips": 129,
+        "false_triggers": 0
+      },
+      "assistant": {
+        "clips": 129,
+        "false_triggers": 1
+      },
+      "dialogue": {
+        "clips": 129,
+        "false_triggers": 0
+      },
+      "near": {
+        "clips": 258,
+        "false_triggers": 1
+      }
+    },
+    "threshold": 0.992
+  },
+  "tune": {
+    "background": {
+      "dev-other": {
+        "false_triggers": 0,
+        "peak": 0.5067495,
+        "seconds": 2970.0
+      },
+      "dev-other-rest": {
+        "false_triggers": 0,
+        "peak": 0.9853243,
+        "seconds": 15466.24
+      }
+    },
+    "background_false_triggers": 0,
+    "background_hours": 5.121178,
+    "command_hits_by_first_word": {
+      "clipped_over_80_ms": 4,
+      "clipped_up_to_80_ms": 41,
+      "complete": 35,
+      "lost": 0
+    },
+    "continuous_command_lag_ms": {
+      "max": 178.38,
+      "min": -181.38,
+      "p50": 56.25,
+      "p90": 108.19,
+      "p95": 123.22
+    },
+    "cooldown_ms": 1280,
+    "duplicate_hits": 0,
+    "end_to_first_hit_ms": {
+      "max": 178.38,
+      "min": -224.12,
+      "p50": -0.38,
+      "p90": 95.39,
+      "p95": 107.64
+    },
+    "false_per_hour": 0.0,
+    "first_word_onset_to_hit_ms": {
+      "max": 155.19,
+      "min": -252.62,
+      "p50": 8.28,
+      "p90": 70.22,
+      "p95": 77.63
+    },
+    "hits_outside_target": 0,
+    "missed": 23,
+    "negative_peak": {
+      "max": 0.9999553,
+      "min": 1.48e-05,
+      "p50": 0.0011251,
+      "p90": 0.1596845,
+      "p95": 0.456719
+    },
+    "positive_hits": 163,
+    "positive_peak": {
+      "max": 0.9999934,
+      "min": 0.0127578,
+      "p50": 0.999944,
+      "p90": 0.999987,
+      "p95": 0.9999898
+    },
+    "positives": {
+      "all": {
+        "hits": 163,
+        "misses": 23
+      },
+      "clean": {
+        "hits": 57,
+        "misses": 5
+      },
+      "command": {
+        "hits": 80,
+        "misses": 13
+      },
+      "gb": {
+        "hits": 81,
+        "misses": 9
+      },
+      "room": {
+        "hits": 56,
+        "misses": 6
+      },
+      "speech": {
+        "hits": 50,
+        "misses": 12
+      },
+      "us": {
+        "hits": 82,
+        "misses": 14
+      },
+      "wake": {
+        "hits": 83,
+        "misses": 10
+      }
+    },
+    "sha256": "1f291af0d917347ae4e550fd597f2ebdd0181bfa1663fb68522bdaa90f3db112",
+    "silence_frames": 16,
+    "speakers": 31,
+    "split": "tune",
+    "synthetic_negatives": {
+      "Hey Google!": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "Hey Jarvis!": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "Hey Joe!": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "Hey Moto!": {
+        "clips": 93,
+        "false_triggers": 4
+      },
+      "Mojo!": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "assistant": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "dialogue": {
+        "clips": 93,
+        "false_triggers": 0
+      },
+      "near": {
+        "clips": 186,
+        "false_triggers": 1
+      }
+    },
+    "threshold": 0.992
+  },
+  "tuning_sample": [
+    {
+      "cooldown_ms": 1280,
+      "cost": 367.5,
+      "false_background": 9,
+      "false_clips": 40,
+      "late_commands": 3,
+      "max_span_ms": 560,
+      "misses": 16,
+      "p90_lag_ms": 50.3,
+      "p90_word_lag_ms": 16.91,
+      "threshold": 0.5
+    },
+    {
+      "cooldown_ms": 1280,
+      "cost": 139.0,
+      "false_background": 3,
+      "false_clips": 16,
+      "late_commands": 4,
+      "max_span_ms": 560,
+      "misses": 15,
+      "p90_lag_ms": 75.5,
+      "p90_word_lag_ms": 41.24,
+      "threshold": 0.9
+    },
+    {
+      "cooldown_ms": 1280,
+      "cost": 105.5,
+      "false_background": 2,
+      "false_clips": 12,
+      "late_commands": 5,
+      "max_span_ms": 480,
+      "misses": 19,
+      "p90_lag_ms": 78.0,
+      "p90_word_lag_ms": 55.95,
+      "threshold": 0.95
+    },
+    {
+      "cooldown_ms": 1280,
+      "cost": 41.0,
+      "false_background": 0,
+      "false_clips": 8,
+      "late_commands": 4,
+      "max_span_ms": 480,
+      "misses": 23,
+      "p90_lag_ms": 89.9,
+      "p90_word_lag_ms": 66.69,
+      "threshold": 0.99
+    },
+    {
+      "cooldown_ms": 1280,
+      "cost": 35.0,
+      "false_background": 0,
+      "false_clips": 5,
+      "late_commands": 4,
+      "max_span_ms": 480,
+      "misses": 23,
+      "p90_lag_ms": 95.4,
+      "p90_word_lag_ms": 70.22,
+      "threshold": 0.992
+    },
+    {
+      "cooldown_ms": 1280,
+      "cost": 46.0,
+      "false_background": 0,
+      "false_clips": 3,
+      "late_commands": 8,
+      "max_span_ms": 400,
+      "misses": 36,
+      "p90_lag_ms": 105.0,
+      "p90_word_lag_ms": 81.01,
+      "threshold": 0.999
+    }
+  ]
+}

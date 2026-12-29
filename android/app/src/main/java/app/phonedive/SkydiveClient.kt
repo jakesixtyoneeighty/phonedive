@@ -47,6 +47,54 @@ import kotlin.coroutines.suspendCoroutine
 import kotlin.math.min
 
 /**
+ * The requested mic state belongs to the session, not a single PeerConnection. WebRTC resets
+ * its mute flag when reconnecting. Restore the user's choice before every connect.
+ */
+internal class SkydiveMicrophone(
+    private val mode: String,
+    applyRecording: (Boolean, () -> Unit) -> Unit,
+    onStatus: (Boolean, Boolean) -> Unit,
+    allowHandsFree: Boolean = true,
+) {
+    private val session = SessionMicrophone(applyRecording, onStatus)
+    @Volatile var requested = mode == "live" && allowHandsFree
+        private set
+    @Volatile private var holding = false
+    @Volatile private var openedAt = 0.0
+
+    fun request(on: Boolean, hold: Boolean, now: Double) {
+        requested = on && mode != "type"
+        holding = requested && hold
+        openedAt = now
+        session.setMuted(!requested)
+    }
+
+    fun releaseHold(allowHandsFree: Boolean, now: Double) {
+        if (holding) request(allowHandsFree, hold = false, now = now)
+    }
+
+    fun connect(now: Double) {
+        openedAt = now
+        session.setMuted(!requested)
+        session.connect()
+    }
+
+    fun reset() {
+        // A dropped wake turn must not reopen the mic after a long, automatic reconnect.
+        if (session.connected && mode != "live") {
+            requested = false
+            holding = false
+        }
+        session.reset()
+    }
+
+    fun shouldSleep(now: Double, heardAt: Double, followUp: Int): Boolean =
+        requested && !holding && (mode == "smart" || mode == "wake") &&
+            (now - maxOf(openedAt, heardAt) >= followUp.coerceAtLeast(4) ||
+                (mode == "wake" && now - openedAt >= 60))
+}
+
+/**
  * Full-duplex OpenAI Skydive WebRTC client for PhoneDive Android (`https://chatgpt.com/realtime/sd`),
  * matching `PallavAg/mobile-dive` and PhoneDive iOS `SkydiveClient.swift`.
  */
@@ -63,8 +111,10 @@ class SkydiveClient(
     private val main = Handler(Looper.getMainLooper())
     private val uiRes get() = Strings.of(svc, svc.prefs)
 
-    @Volatile override var micStreaming: Boolean = false
-        private set
+    override val micStreaming get() = sessionMic.requested
+    private val chimeOnInput = AtomicBoolean()
+    @Volatile private var mutedForPlayback = false
+    private var lastLevelAt = 0L
     @Volatile private var closed = false
     @Volatile private var active = false
     @Volatile private var scrolling = false
@@ -84,24 +134,34 @@ class SkydiveClient(
     private var dataChannel: DataChannel? = null
     private var ttsJob: Job? = null
     private val cursorLock = Any()
-    private val sessionMic = SessionMicrophone(
+    private val sessionMic: SkydiveMicrophone = SkydiveMicrophone(
+        mode = svc.prefs.micMode,
+        allowHandsFree = svc.allowHandsFree,
         applyRecording = { enabled, applied ->
-            scope.launch {
-                val pc = peerConnection
-                val track = audioTrack
-                if (closed || pc == null || track == null) return@launch
+            // Serialized with teardown and reconnect. An old enable must never overtake Stop.
+            val pc = peerConnection
+            val track = audioTrack
+            if (!closed && active && pc != null && track != null) {
                 runCatching {
+                    mutedForPlayback = svc.voice.playbackActive
+                    audioDeviceModule?.setMicrophoneMute(!enabled || mutedForPlayback)
                     if (enabled) pc.setAudioRecording(true)
-                    track.setEnabled(enabled)
+                    check(track.setEnabled(enabled))
                     if (!enabled) pc.setAudioRecording(false)
+                }.onSuccess { applied() }.onFailure {
+                    runCatching { track.setEnabled(false) }.getOrNull()
+                    runCatching { pc.setAudioRecording(false) }.getOrNull()
+                    main.post {
+                        if (!closed && peerConnection === pc) {
+                            close()
+                            onSessionEnded(uiRes.getString(R.string.voice_mic_unavailable))
+                        }
+                    }
                 }
-                main.post { if (!closed) applied() }
             }
         },
-        onStatus = { muted, connected ->
-            if (connected && !closed) {
-                onState(if (muted) AgentState.IDLE else AgentState.LISTENING, null)
-            }
+        onStatus = { _, connected ->
+            if (connected && !closed) onState(restState(svc), null)
         },
     )
 
@@ -137,9 +197,11 @@ class SkydiveClient(
     private val line = SkydiveCallLine()
 
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
+    override val awaitingApproval get() = confirmBox != null
     private val confirmWithdrawn = AtomicBoolean(false)
 
     private var startupMs = 0L
+    private val callStarted = AtomicBoolean()
     private val firstFrame = java.util.concurrent.atomic.AtomicBoolean()
     private fun frameSent() {
         if (firstFrame.compareAndSet(false, true)) {
@@ -160,20 +222,43 @@ class SkydiveClient(
             onError(uiRes.getString(R.string.skydive_sign_in_required))
             return
         }
+        // Arming alone must also work without network access. Connect on activation or text.
+        if (svc.prefs.micMode != "wake") ensureCall()
+    }
+
+    private fun ensureCall() {
+        if (closed || !svc.sessionOn || !callStarted.compareAndSet(false, true)) return
+        startupMs = SystemClock.uptimeMillis()
         onState(AgentState.THINKING, uiRes.getString(R.string.skydive_status_connecting))
         startCall(earlier = null)
     }
 
+    @Synchronized
     override fun setMicActive(active: Boolean, hold: Boolean) {
-        if (active && svc.prefs.micMode == "type") return
-        micStreaming = active
-        sessionMic.setMuted(!active)
-        if (this.active && !sessionMic.connected) {
-            sessionMic.connect()
-        }
+        if (closed || (active && (!svc.sessionOn || svc.prefs.micMode == "type"))) return
+        if (active) svc.wake.stop() else chimeOnInput.set(false)
+        if (!active && awaitingApproval) svc.voice.quiet()
+        sessionMic.request(active, hold, nowSec())
+        if (active) ensureCall()
     }
 
-    override fun releaseHold() {}
+    override fun startAfterWake(input: WakeInput) {
+        // This SDK owns its own AudioRecord. Play the ready cue only on the first WebRTC samples.
+        input.close()
+        if (closed || !svc.sessionOn || svc.prefs.micMode != "wake") return
+        chimeOnInput.set(true)
+        setMicActive(true)
+    }
+
+    @Synchronized
+    override fun releaseHold() {
+        if (closed) return
+        sessionMic.releaseHold(svc.sessionOn && svc.allowHandsFree, nowSec())
+        if (!micStreaming) {
+            chimeOnInput.set(false)
+            if (awaitingApproval) svc.voice.quiet()
+        }
+    }
 
     private val queued = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
@@ -182,6 +267,7 @@ class SkydiveClient(
         if (closed || words.isEmpty() || words.toByteArray().size > 4096) return
         if (!active || !scene.shown) {
             queued.set(words)
+            ensureCall()
             return
         }
         val dc = dataChannel ?: return
@@ -197,12 +283,12 @@ class SkydiveClient(
             .toString()
         line.moved()
         usedAtSec = nowSec()
-        sendJson(dc, msg)
+        if (!sendJson(dc, msg)) {
+            onError(uiRes.getString(R.string.fault_pd64_steps))
+            return
+        }
+        if (!awaitingApproval) onState(AgentState.THINKING, null)
         L.i(TAG, "skydive: sent typed text (${words.length} chars)")
-    }
-
-    override fun confirmTapped(yes: Boolean) {
-        confirmBox?.complete(yes)
     }
 
     override fun pushScreenIfChanged(force: Boolean) {
@@ -218,13 +304,16 @@ class SkydiveClient(
 
     override fun stopPlayback() {}
 
+    @Synchronized
     override fun close() {
+        if (closed) return
         closed = true
         queued.set(null)
         sessionJob?.cancel()
         sessionJob = null
         teardownConnection(releaseProjection = true)
-        micStreaming = false
+        chimeOnInput.set(false)
+        sessionMic.request(false, false, nowSec())
         scope.cancel()
     }
 
@@ -234,9 +323,11 @@ class SkydiveClient(
         active = false
         activeVideoSink = null
         confirmWithdrawn.set(true)
-        confirmBox?.complete(false)
+        confirmBox?.let { box ->
+            box.complete(false)
+            svc.overlay.hideConfirm(box)
+        }
         confirmBox = null
-        main.post { svc.overlay.hideConfirm() }
         flushJob?.cancel(); flushJob = null
         quietJob?.cancel(); quietJob = null
         framePumpJob?.cancel(); framePumpJob = null
@@ -328,8 +419,26 @@ class SkydiveClient(
         val adm = JavaAudioDeviceModule.builder(svc.applicationContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
-            .setSamplesReadyCallback { if (SkydiveQuiet.isLoud(it.data)) heardAtSec = nowSec() }
+            .setSamplesReadyCallback { sample ->
+                if (!active || closed || !micStreaming) return@setSamplesReadyCallback
+                val block = svc.voice.playbackActive
+                if (block != mutedForPlayback) {
+                    mutedForPlayback = block
+                    audioDeviceModule?.setMicrophoneMute(block)
+                }
+                if (block) return@setSamplesReadyCallback
+                if (chimeOnInput.compareAndSet(true, false)) {
+                    main.post { if (active && !closed && micStreaming) svc.wake.chime() }
+                }
+                val now = SystemClock.uptimeMillis()
+                if (SkydiveQuiet.isLoud(sample.data)) heardAtSec = now / 1000.0
+                if (now - lastLevelAt >= 50) {
+                    lastLevelAt = now
+                    svc.overlay.level(LivePcm.level(sample.data))
+                }
+            }
             .createAudioDeviceModule()
+        adm.setMicrophoneMute(true)
         audioDeviceModule = adm
 
         val projectionGrant = svc.pendingProjectionIntent?.also { svc.pendingProjectionIntent = null }
@@ -501,12 +610,14 @@ class SkydiveClient(
         if (verified != true) throw SkydiveAuthException(uiRes.getString(R.string.share_failed), accountIssue = true)
         viewRevision += 1
         changeView(viewRevision, afterSec = nowSec())
-        active = true
-
-        val wantMic = svc.prefs.micMode != "type" && !sessionMic.muted
-        micStreaming = wantMic
-        sessionMic.setMuted(!wantMic)
-        sessionMic.connect()
+        synchronized(this) {
+            if (closed || peerConnection !== pc) return
+            active = true
+            sessionMic.connect(nowSec())
+        }
+        main.post {
+            if (active && !closed && !micStreaming && svc.agent.liveClient === this) svc.armWakeIfEnabled()
+        }
         L.i(TAG, "skydive: WebRTC live (${targetW}x${targetH}, hwStream=$useHardwareStream, rejoins=$rejoins)")
 
         val startedHardware = if (screenCapturer != null) {
@@ -550,6 +661,15 @@ class SkydiveClient(
             while (isActive && active && !closed) {
                 delay(1000)
                 val now = nowSec()
+                if (sessionMic.shouldSleep(now, heardAtSec, svc.prefs.followUpSeconds)) {
+                    main.post {
+                        if (active && !closed && svc.agent.liveClient === this@SkydiveClient &&
+                            sessionMic.shouldSleep(nowSec(), heardAtSec, svc.prefs.followUpSeconds)) {
+                            setMicActive(false)
+                            svc.armWakeIfEnabled()
+                        }
+                    }
+                }
                 if (confirmBox != null || svc.voice.tts.speaking) {
                     usedAtSec = now
                 } else if (svc.prefs.quietAutoEnd && SkydiveQuiet.isOver(now - usedAtSec, now - heardAtSec)) {
@@ -865,32 +985,64 @@ class SkydiveClient(
 
     private suspend fun askOwnerConfirm(body: JSONObject): Boolean {
         if (svc.prefs.yoloMode) return active && !closed
-        val req = SkydiveConfirmRequest.parse(body)
+        val approval = SkydiveApproval.from(body) ?: return false
         confirmWithdrawn.set(false)
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         val box = CompletableDeferred<Boolean>()
         confirmBox = box
         onState(AgentState.WAITING, null)
+        val speakPrompt = micStreaming && svc.prefs.speakReplies
         main.post {
-            svc.overlay.showConfirm(req.text, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = 0)
+            if (closed || !active || !svc.sessionOn || svc.agent.liveClient !== this ||
+                confirmBox !== box || confirmWithdrawn.get() || box.isCompleted) return@post
+            val target = approval.target.ifEmpty { svc.frontApp().orEmpty() }
+            svc.overlay.showConfirm(approval.question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic),
+                target = target, owner = box, decide = { yes ->
+                    if (confirmBox === box && active && !closed && !confirmWithdrawn.get() &&
+                        svc.sessionOn && svc.agent.liveClient === this) box.complete(yes)
+                })
+            if (speakPrompt && micStreaming && !svc.voice.playbackActive) svc.voice.sayCue(approval.question)
         }
-        svc.voice.sayCue(req.text)
 
         val deadline = SystemClock.uptimeMillis() + 90_000L
         var approved = false
         while (SystemClock.uptimeMillis() < deadline && active && !closed && !confirmWithdrawn.get()) {
             if (box.isCompleted) {
-                approved = runCatching { box.getCompleted() }.getOrDefault(false)
+                approved = box.await()
                 break
             }
             delay(40)
         }
-        confirmBox = null
-        main.post { svc.overlay.hideConfirm() }
+        if (confirmBox === box) confirmBox = null
+        svc.overlay.hideConfirm(box)
+        main.post {
+            if (svc.agent.liveClient !== this) return@post
+            if (active && !closed && !micStreaming) svc.armWakeIfEnabled()
+        }
         if (active) {
-            onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+            onState(restState(svc), null)
         }
         return approved && active && !confirmWithdrawn.get()
+    }
+
+    /** Never mirror arbitrary typed content into a floating, potentially shared status. */
+    private fun actionLabel(gesture: SkydiveGesture): String {
+        val res = uiRes
+        val label = when (gesture) {
+            is SkydiveGesture.Hold -> R.string.step_hold
+            is SkydiveGesture.Tap -> R.string.step_tap
+            is SkydiveGesture.Drag -> R.string.step_drag
+            is SkydiveGesture.Text -> R.string.step_type
+            SkydiveGesture.Enter -> R.string.step_enter
+            SkydiveGesture.Erase -> R.string.step_erase
+            SkydiveGesture.Home -> R.string.step_home
+            SkydiveGesture.Spotlight -> R.string.step_search
+            SkydiveGesture.Switcher -> R.string.step_recents
+            SkydiveGesture.Screenshot -> R.string.step_screenshot
+            is SkydiveGesture.Open -> return res.getString(R.string.step_with_target_fmt,
+                res.getString(R.string.step_open), gesture.appName)
+        }
+        return res.getString(label)
     }
 
     private suspend fun handleMessage(dc: DataChannel, raw: String, arrival: Double) {
@@ -993,7 +1145,7 @@ class SkydiveClient(
                             ttsJob?.cancel()
                             ttsJob = scope.launch {
                                 delay(380)
-                                if (active && !closed) svc.voice.say(combined)
+                                if (active && !closed && svc.agent.liveClient === this@SkydiveClient) svc.voice.say(combined)
                             }
                         }
                         ok = true
@@ -1036,7 +1188,7 @@ class SkydiveClient(
                                         scrolling = isDrag
                                         try {
                                             closeAnswerCard()
-                                            onState(AgentState.ACTING, g.summary)
+                                            onState(AgentState.ACTING, actionLabel(g))
                                             val dispatchAt = SystemClock.uptimeMillis()
                                             val app = svc.rootInActiveWindow?.packageName?.toString()
                                             val leaves = g is SkydiveGesture.Home || g is SkydiveGesture.Open ||
@@ -1092,7 +1244,7 @@ class SkydiveClient(
         }
         postOutbox(dc, more = false)
         if (active) {
-            onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+            onState(restState(svc), null)
         }
     }
 

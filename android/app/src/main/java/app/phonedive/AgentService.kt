@@ -1,6 +1,7 @@
 package app.phonedive
 
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.content.BroadcastReceiver
@@ -10,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.view.KeyEvent
@@ -19,6 +21,7 @@ import android.widget.Toast
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -40,6 +43,9 @@ class AgentService : AccessibilityService(), Voice.Listener {
     lateinit var overlay: Overlay
     lateinit var voice: Voice
     lateinit var wake: WakeWord
+    var wakeProblem: Int? = null
+        private set
+    val voiceProblem: Int? get() = voice.problem
     lateinit var agent: Agent
     lateinit var apps: Apps
     lateinit var projectionStream: MediaProjectionStream
@@ -61,9 +67,26 @@ class AgentService : AccessibilityService(), Voice.Listener {
             if (sessionOn) endSession("screen locked")
         }
     }
-    private var sessionId = 0L
+    internal var sessionId = 0L
+        private set
+    internal var retryDraft: String? = null
+        private set
     var sessionOn = false
         private set
+    private var sessionProvider: String? = null
+    private var sessionMode: String? = null
+    var allowHandsFree = false
+        private set
+    internal val microphoneGranted: Boolean
+        get() = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    fun requestVoice() {
+        if (sessionOn && microphoneGranted && SessionRules.voiceEnabled(prefs.micMode)) allowHandsFree = true
+    }
+
+    fun muteContinuous() {
+        if (prefs.micMode == "live") allowHandsFree = false
+    }
 
     /** Android's own message when it hides an app from a screen share, in the language of the phone. */
     private val hiddenFromShareText: String?
@@ -109,9 +132,8 @@ class AgentService : AccessibilityService(), Voice.Listener {
     }
 
     // Volume-Down Walkie-Talkie PTT & Double-Tap Emergency Stop state.
-    private var volDownAt = 0L
-    private var lastVolPressAt = 0L
-    private var volPttActive = false
+    private val volume = VolumePress()
+    private var volumeHold: Job? = null
 
     override fun onServiceConnected() {
         L.init(filesDir)
@@ -123,15 +145,30 @@ class AgentService : AccessibilityService(), Voice.Listener {
         apps = Apps(this)
         projectionStream = MediaProjectionStream(this)
         voice = Voice(this, prefs, this)
-        wake = WakeWord(this) { onWakeWordDetected() }
+        wake = WakeWord(
+            this,
+            playbackActive = {
+                val live = agent.liveClient
+                voice.playbackActive || live?.playbackActive == true || live?.awaitingApproval == true
+            },
+            onArmed = {
+                if (canArmWake() && VoiceService.microphoneReady) {
+                    wakeProblem = null
+                    overlay.state(AgentState.WAKE)
+                    onStateChanged?.invoke()
+                } else wake.stop()
+            },
+            onProblem = ::reportWakeProblem,
+            onWake = ::onWakeWordDetected,
+        )
         agent = Agent(this)
         instance = this
         onStateChanged?.invoke()
         if (BuildConfig.DEBUG) {
-            registerReceiver(debug, IntentFilter(DEBUG_ACTION), "android.permission.DUMP", null, Context.RECEIVER_EXPORTED)
+            ContextCompat.registerReceiver(this, debug, IntentFilter(DEBUG_ACTION), "android.permission.DUMP", null, ContextCompat.RECEIVER_EXPORTED)
         }
         TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
-        L.i(TAG, "PhoneDive 10x service connected")
+        L.i(TAG, "Hey Mojo service connected")
         // The setup sent the user to the Accessibility settings. Bring PhoneDive back for the next step.
         // The switch works, so a later visit to the setup needs only the last step of the guide.
         prefs.restrictedStage = 2
@@ -146,8 +183,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 }.onFailure { L.i(TAG, "return to setup failed: ${it.message}") }
             }
         }
-        if (prefs.resumeUntil > System.currentTimeMillis()) {
-            prefs.resumeUntil = 0
+        if (prefs.takeResume() && isDeviceInteractiveAndUnlocked()) {
             L.i(TAG, "auto-resuming session after system Settings pause")
             startSession(listenNow = false)
         }
@@ -184,35 +220,49 @@ class AgentService : AccessibilityService(), Voice.Listener {
         }
     }
 
-    /** Volume-Down Walkie-Talkie PTT (hold >220ms) & Double-Tap Emergency Stop (<380ms). */
+    private fun resetVolume() {
+        volumeHold?.cancel()
+        volumeHold = null
+        volume.reset()
+    }
+
+    /** Long-press Volume Down to talk. A second short tap cancels work. */
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        if (!sessionOn || !prefs.volumePtt || event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return super.onKeyEvent(event)
-        val now = SystemClock.uptimeMillis()
+        if (!sessionOn || event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return super.onKeyEvent(event)
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
-                if (event.repeatCount == 0) {
-                    if (now - lastVolPressAt < 380 && (agent.busy || agent.waiting)) {
-                        lastVolPressAt = 0L
-                        agent.stopTask(spoken = false)
-                        return true
-                    }
-                    volDownAt = now
-                    lastVolPressAt = now
-                } else if (!volPttActive && now - volDownAt > 200) {
-                    volPttActive = true
-                    agent.pttDown()
+                if (!prefs.volumePtt) return super.onKeyEvent(event)
+                if (event.repeatCount != 0) return volume.talking
+                volumeHold?.cancel()
+                val key = event.downTime
+                val canStop = SessionRules.volumeCanStop(prefs.micMode, agent.busy, agent.waiting, agent.liveClient != null)
+                if (volume.press(key, canStop)) {
+                    if (prefs.micMode == "wake") endSession("volume stop")
+                    else agent.stopTask(spoken = false)
                     return true
                 }
-                if (volPttActive) return true
+                if (microphoneGranted && SessionRules.voiceEnabled(prefs.micMode)) {
+                    val session = sessionId
+                    volumeHold = scope.launch {
+                        delay(VolumePress.HOLD_MS)
+                        if (sessionOn && sessionId == session && prefs.volumePtt &&
+                            SessionRules.voiceEnabled(prefs.micMode) && isDeviceInteractiveAndUnlocked() && volume.hold(key)) {
+                            L.d(TAG, "Volume push-to-talk started")
+                            agent.pttDown()
+                        }
+                    }
+                }
             }
             KeyEvent.ACTION_UP -> {
-                if (volPttActive) {
-                    volPttActive = false
+                volumeHold?.cancel()
+                volumeHold = null
+                if (volume.release()) {
+                    L.d(TAG, "Volume push-to-talk released")
                     agent.pttUp()
-                    return true
                 }
             }
         }
+        // Preserve normal volume handling for the initial down/up pair.
         return super.onKeyEvent(event)
     }
 
@@ -289,14 +339,17 @@ class AgentService : AccessibilityService(), Voice.Listener {
         onStateChanged?.invoke()
         if (BuildConfig.DEBUG) runCatching { unregisterReceiver(debug) }
         if (::agent.isInitialized) {
-            if (sessionOn) {
-                prefs.resumeUntil = System.currentTimeMillis() + RESUME_WINDOW_MS
+            val resumable = sessionOn && sessionProvider == prefs.provider && sessionMode == prefs.micMode &&
+                !agent.busy && !agent.waiting && agent.liveClient?.awaitingApproval != true &&
+                SessionRules.allowResume(prefs.micMode, allowHandsFree, agent.liveClient?.micStreaming ?: voice.listening, wake.active)
+            if (resumable && isDeviceInteractiveAndUnlocked()) {
+                prefs.rememberResume(System.currentTimeMillis() + RESUME_WINDOW_MS)
                 Toast.makeText(
                     applicationContext,
                     Strings.of(applicationContext, prefs).getString(R.string.toast_paused_in_settings),
                     Toast.LENGTH_SHORT
                 ).show()
-            }
+            } else prefs.clearResume()
             endSession("service destroyed"); agent.shutdown(); voice.release(); wake.release()
         }
         scope.cancel()
@@ -304,13 +357,18 @@ class AgentService : AccessibilityService(), Voice.Listener {
     }
 
     /**
-     * Starts a PhoneDive session.
-     * In SMART mode (default), mic starts OFF unless [listenNow]=true (e.g. triggered by Assistant/Widget)!
+     * A new session opened [fromText] stays muted until explicit voice activation.
+     * In Smart mode the mic starts off unless [listenNow] is true (assistant or widget).
      * When [projectionIntent] is provided, upgrades the foreground service with `mediaProjection` so
      * Skydive gets 30 FPS hardware WebRTC video and all other providers get ~5 ms GPU screenshots.
      */
-    fun startSession(listenNow: Boolean = false, projectionIntent: Intent? = null) {
-        if (!prefs.hasActiveCredentials || (prefs.provider == "skydive" && projectionIntent == null &&
+    fun startSession(listenNow: Boolean = false, projectionIntent: Intent? = null, fromText: Boolean = false) {
+        if (sessionOn && sessionProvider != prefs.provider) {
+            endSession("provider changed")
+            return
+        }
+        val needsMicrophone = listenNow && SessionRules.voiceEnabled(prefs.micMode) && !microphoneGranted
+        if (needsMicrophone || !prefs.hasActiveCredentials || (prefs.provider == "skydive" && projectionIntent == null &&
             pendingProjectionIntent == null && !prefs.screenshotConsent)) {
             if (sessionOn) endSession("sharing permission needed")
             val intent = Intent(this, MainActivity::class.java)
@@ -324,29 +382,34 @@ class AgentService : AccessibilityService(), Voice.Listener {
         val withProjection = pendingProjectionIntent != null || projectionStream.isActive
         if (!sessionOn) {
             sessionId++
+            sessionProvider = prefs.provider
+            sessionMode = prefs.micMode
+            allowHandsFree = !fromText && microphoneGranted && SessionRules.voiceEnabled(prefs.micMode)
             sessionOn = true
             lastFault = null
+            retryDraft = null
+            wakeProblem = null
+            voice.clearProblem()
             onStateChanged?.invoke()
-            overlay.show()
+            if (!overlay.show()) {
+                endSession("overlay unavailable")
+                return
+            }
             if (!screenOffRegistered) {
                 runCatching {
-                    registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
+                    ContextCompat.registerReceiver(this, screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
                     screenOffRegistered = true
                 }
             }
-            val vsIntent = Intent(this, VoiceService::class.java)
-                .putExtra(VoiceService.EXTRA_WITH_PROJECTION, withProjection)
-            runCatching { startForegroundService(vsIntent) }
-                .onFailure { L.w(TAG, "foreground service failed: ${it.message}") }
+            startVoiceService(withProjection)
             agent.warm()
             apps.preload()
             TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
             L.i(TAG, "session started (provider=${prefs.provider}, micMode=${prefs.micMode}, projection=$withProjection)")
-        } else if (projectionIntent != null) {
-            val vsIntent = Intent(this, VoiceService::class.java)
-                .putExtra(VoiceService.EXTRA_WITH_PROJECTION, true)
-            runCatching { startForegroundService(vsIntent) }
+        } else if (projectionIntent != null || (microphoneGranted && !VoiceService.microphoneReady)) {
+            startVoiceService(withProjection)
         }
+        if (listenNow) requestVoice()
         // For non-Skydive providers, start the shared 30 FPS MediaProjection ImageReader stream if granted.
         if (prefs.provider != "skydive" && pendingProjectionIntent != null && !projectionStream.isActive) {
             val grant = pendingProjectionIntent
@@ -371,18 +434,21 @@ class AgentService : AccessibilityService(), Voice.Listener {
             (prefs.provider == "gemini_live" && !prefs.geminiKey.isNullOrBlank()) ||
             (prefs.provider == "openai_realtime" && !prefs.openaiKey.isNullOrBlank())) {
             if (agent.startLiveIfSelected()) {
-                if (listenNow) agent.liveClient?.setMicActive(true)
-                else if (prefs.micMode == "wake") armWakeIfEnabled()
+                if (listenNow) {
+                    wake.stop()
+                    if (prefs.micMode == "type") overlay.showCommandBar()
+                    else agent.liveClient?.setMicActive(true)
+                } else if (prefs.micMode == "wake") armWakeIfEnabled()
                 return
             }
         }
         when {
-            prefs.micMode == "live" -> {
+            SessionRules.autoListen(prefs.micMode, allowHandsFree) -> {
                 wake.stop()
                 voice.start(oneShot = false)
-                overlay.state(AgentState.LISTENING)
+                if (voice.listening) overlay.state(AgentState.LISTENING)
             }
-            prefs.micMode == "type" -> {
+            !SessionRules.voiceEnabled(prefs.micMode) -> {
                 wake.stop()
                 voice.stop()
                 overlay.state(AgentState.IDLE)
@@ -391,7 +457,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             listenNow -> {
                 wake.stop()
                 voice.start(oneShot = true)
-                overlay.state(AgentState.LISTENING)
+                if (voice.listening) overlay.state(AgentState.LISTENING)
             }
             prefs.micMode == "wake" -> {
                 voice.stop()
@@ -408,6 +474,20 @@ class AgentService : AccessibilityService(), Voice.Listener {
     /** Call after the provider, the Live model, or the microphone mode changes. It restarts the listening setup. */
     fun applySettings() {
         if (!sessionOn) return
+        // A task, projection grant or outstanding approval belongs to exactly one provider.
+        if (SessionRules.mustEnd(sessionProvider, prefs.provider, agent.busy,
+                agent.waiting || agent.liveClient?.awaitingApproval == true)) {
+            endSession("settings changed")
+            return
+        }
+        if (prefs.micMode != sessionMode) {
+            sessionMode = prefs.micMode
+            allowHandsFree = microphoneGranted && SessionRules.voiceEnabled(prefs.micMode)
+        }
+        resetVolume()
+        wakeProblem = null
+        voice.clearProblem()
+        clearFault()
         if (prefs.provider == "skydive" && projectionStream.isActive) {
             projectionStream.stop()
         }
@@ -419,30 +499,106 @@ class AgentService : AccessibilityService(), Voice.Listener {
         L.i(TAG, "settings applied (provider=${prefs.provider}, micMode=${prefs.micMode}, live model=${prefs.geminiLiveModel})")
     }
 
-    /** Arms the offline "Hey Jarvis" detector when micMode == "wake" and the mic is otherwise idle. */
-    fun armWakeIfEnabled() {
-        if (!sessionOn || prefs.micMode != "wake" || agent.busy || agent.waiting || memory.isRecording || voice.listening) return
-        if (agent.liveClient?.micStreaming == true) return
-        wake.start()
-        overlay.state(AgentState.WAKE)
+    private fun startVoiceService(withProjection: Boolean) {
+        // A typed request with neither grant runs under the existing accessibility session.
+        if (!SessionRules.mayStartMediaService(microphoneGranted, withProjection)) return
+        val intent = Intent(this, VoiceService::class.java)
+            .putExtra(VoiceService.EXTRA_WITH_PROJECTION, withProjection)
+            .putExtra(VoiceService.EXTRA_SESSION, sessionId)
+        try {
+            // Stop can win before onStartCommand. A foreground-start promise would crash the app
+            // if cancelled during that gap. The bound controls request a normal start and the
+            // service promotes immediately for a still-active session, subject to Android's limits.
+            startService(intent)
+        } catch (e: RuntimeException) {
+            L.w(TAG, "foreground service failed: ${e.javaClass.simpleName}")
+            onMicrophoneUnavailable()
+        }
     }
 
-    private fun onWakeWordDetected() {
-        if (!sessionOn || agent.busy || agent.waiting) return
-        if (agent.liveClient != null) {
-            agent.liveClient?.setMicActive(true)
-            overlay.state(AgentState.LISTENING)
-        } else {
-            voice.start(oneShot = true)
-            overlay.state(AgentState.LISTENING)
+    private fun wakeIdle() = sessionOn && allowHandsFree && prefs.micMode == "wake" && !agent.busy && !agent.waiting &&
+        !memory.isRecording && !voice.listening && agent.liveClient?.micStreaming != true &&
+        agent.liveClient?.awaitingApproval != true
+
+    private fun wakeBlocked() = wakeProblem != null || voiceProblem != null || lastFault != null
+    private fun canArmWake() = wakeIdle() && !wakeBlocked() && isDeviceInteractiveAndUnlocked()
+
+    /** The home view and foreground notification can draw before the queued overlay state arrives. */
+    internal fun displayState(): AgentState {
+        val state = overlay.state
+        if (!sessionOn || state != AgentState.IDLE) return state
+        return when {
+            wake.active -> AgentState.WAKE
+            voice.listening || agent.liveClient?.micStreaming == true -> AgentState.LISTENING
+            canArmWake() -> AgentState.ARMING
+            else -> state
+        }
+    }
+
+    /** The foreground service calls again once Android confirms the microphone service type. */
+    fun armWakeIfEnabled() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch { armWakeIfEnabled() }
+            return
+        }
+        if (wakeBlocked()) {
+            wake.stop()
+            if (wakeIdle()) overlay.state(AgentState.IDLE)
+            return
+        }
+        if (!canArmWake()) return
+        if (!microphoneGranted) {
+            onMicrophoneUnavailable()
+            return
+        }
+        // Cold model verification and starting the microphone FGS can take several frames.
+        // Keep Stop available without reporting that the mic is off or already listening.
+        if (!wake.active) overlay.state(AgentState.ARMING)
+        if (!VoiceService.microphoneReady) return
+        wake.start()
+    }
+
+    fun onMicrophoneUnavailable() {
+        if (!sessionOn || !allowHandsFree || prefs.micMode != "wake") return
+        wake.stop()
+        // Record the error before stop() calls back into armWakeIfEnabled().
+        reportWakeProblem(R.string.wake_mic_unavailable)
+        if (!VoiceService.microphoneReady) {
+            if (voice.listening) voice.stop()
+            agent.liveClient?.takeIf { it.micStreaming }?.setMicActive(false)
+        }
+    }
+
+    private fun reportWakeProblem(reason: Int) {
+        if (!sessionOn || !allowHandsFree || prefs.micMode != "wake") return
+        if (wakeIdle()) overlay.state(AgentState.IDLE)
+        if (wakeProblem == reason) return
+        wakeProblem = reason
+        overlay.agentText(Strings.of(this, prefs).getString(reason), 7000)
+        onStateChanged?.invoke()
+    }
+
+    private fun onWakeWordDetected(input: WakeInput) {
+        if (!canArmWake() || !VoiceService.microphoneReady) {
+            input.close()
+            return
+        }
+        try {
+            val live = agent.liveClient
+            if (live != null) live.startAfterWake(input)
+            else voice.start(oneShot = true, wakeInput = input)
+        } catch (e: RuntimeException) {
+            input.close()
+            L.w(TAG, "Hey Mojo handoff failed: ${e.javaClass.simpleName}")
+            onMicrophoneUnavailable()
         }
     }
 
     fun startRecordingMacro(name: String) {
         if (!sessionOn) startSession(listenNow = false)
         wake.stop()
-        voice.stop()
         memory.startRecording(name)
+        voice.stop()
         overlay.state(AgentState.RECORDING)
         overlay.detail(name.take(16))
         overlay.agentText(
@@ -452,9 +608,17 @@ class AgentService : AccessibilityService(), Voice.Listener {
     }
 
     fun endSession(reason: String = "unknown", notice: String? = null) {
-        if (reason != "service destroyed") prefs.resumeUntil = 0
+        if (reason != "service destroyed") prefs.clearResume()
         if (!sessionOn) return
         sessionOn = false
+        retryDraft = null
+        sessionProvider = null
+        sessionMode = null
+        allowHandsFree = false
+        resetVolume()
+        wakeProblem = null
+        voice.clearProblem()
+        wake.stop()
         onStateChanged?.invoke()
         if (screenOffRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
@@ -466,7 +630,6 @@ class AgentService : AccessibilityService(), Voice.Listener {
         memory.stopRecording(save = false)
         agent.stopLive()
         agent.stopTask(spoken = false)
-        wake.stop()
         voice.stop()
         val showPill = reason == "screen locked" || reason.contains("timed out", ignoreCase = true)
         if (notice != null) {
@@ -476,6 +639,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         } else {
             overlay.hide()
         }
+        VoiceService.sessionEnded()
         stopService(Intent(this, VoiceService::class.java))
         TileService.requestListeningState(this, ComponentName(this, StartTile::class.java))
         L.i(TAG, "session ended ($reason)")
@@ -494,20 +658,22 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     // Voice.Listener
     override fun onSpeechStart() = agent.onSpeechStart()
-    override fun onSpeech(text: String, final: Boolean, nearField: Boolean) = agent.onSpeech(text, final, nearField)
+    override fun onSpeech(text: String, final: Boolean, nearField: Boolean, verified: Boolean) =
+        agent.onSpeech(text, final, nearField, verified)
     override fun onLevel(rms: Float) { overlay.level(rms) }
     override fun onSpeechEnd() { if (overlay.state == AgentState.HEARING) overlay.state(AgentState.FINISHING) }
     override fun onListening(on: Boolean, followUp: Boolean) {
+        if (on || voiceProblem != null) onStateChanged?.invoke()
         if (!sessionOn || agent.busy || agent.waiting || memory.isRecording) return
         if (on) {
             overlay.state(if (followUp) AgentState.FOLLOW_UP else AgentState.LISTENING)
-        } else if (prefs.micMode == "wake") {
+        } else if (allowHandsFree && prefs.micMode == "wake") {
             armWakeIfEnabled()
         } else {
             overlay.state(AgentState.IDLE)
         }
     }
-    override fun onVoiceProblem(message: String) { overlay.agentText(message, 7000) }
+    override fun onVoiceProblem(message: String) { overlay.voiceNotice(message) }
 
     private val debug = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -573,8 +739,10 @@ class AgentService : AccessibilityService(), Voice.Listener {
             }
             intent.getStringExtra("partial")?.let { agent.onSpeech(it, false, true) }
             intent.getStringExtra("say")?.let { agent.onSpeech(it, true, true) }
-            intent.getStringExtra("task")?.let { if (!sessionOn) startSession(listenNow = false); agent.handle(it) }
-            if (intent.getBooleanExtra("stop", false)) agent.stopTask(spoken = false)
+            intent.getStringExtra("task")?.let { if (!sessionOn) startSession(fromText = true); agent.handle(it) }
+            if (intent.getBooleanExtra("stop", false)) {
+                if (prefs.micMode == "wake") endSession("debug stop") else agent.stopTask(spoken = false)
+            }
             // Speech-to-text test without a voice. "stt_pcm" logs the text only. "stt_pcm_run" also runs the request.
             intent.getStringExtra("stt_pcm")?.let { path -> wake.stop(); voice.testPcm(java.io.File(path), dry = true) }
             intent.getStringExtra("stt_pcm_next")?.let { path -> voice.testPcmNext(java.io.File(path)) }
@@ -584,7 +752,11 @@ class AgentService : AccessibilityService(), Voice.Listener {
                 voice.testPcm(java.io.File(path), dry = false)
             }
             intent.getStringExtra("wake_pcm")?.let { path ->
-                scope.launch(Dispatchers.IO) { L.i(TAG, "WakeWord PCM test: ${wake.testPcmFile(path)}") }
+                val replay = intent.getStringExtra("wake_replay_id")?.takeIf { it.matches(Regex("[0-9a-f]{12}")) }
+                scope.launch(Dispatchers.IO) {
+                    val suffix = replay?.let { " replay=$it" }.orEmpty()
+                    L.i(TAG, "WakeWord PCM test: ${wake.testPcmFile(path)}$suffix")
+                }
             }
         }
     }
@@ -597,14 +769,28 @@ class AgentService : AccessibilityService(), Voice.Listener {
         @Volatile var onStateChanged: (() -> Unit)? = null
         @Volatile var lastFault: SessionFault? = null
 
-        fun recordFault(provider: String, message: String) {
-            lastFault = SessionFault.classify(provider, message)
+        fun recordFault(provider: String, message: String, draft: String? = null) {
+            val fault = SessionFault.classify(provider, message)
+            lastFault = fault
+            instance?.let { service ->
+                service.scope.launch {
+                    if (!service.sessionOn || lastFault !== fault) return@launch
+                    service.retryDraft = draft?.takeIf { fault.fix == SessionFault.Fix.RETRY }
+                    service.overlay.providerFault(fault)
+                    if (service.prefs.micMode == "wake") {
+                        service.wake.stop()
+                        if (service.wakeIdle()) service.overlay.state(AgentState.IDLE)
+                    }
+                }
+            }
             onStateChanged?.invoke()
         }
 
         fun clearFault() {
             if (lastFault != null) {
+                instance?.retryDraft = null
                 lastFault = null
+                instance?.overlay?.clearFault()
                 onStateChanged?.invoke()
             }
         }

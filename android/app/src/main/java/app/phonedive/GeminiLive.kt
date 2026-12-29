@@ -1,13 +1,8 @@
 package app.phonedive
 
-import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -33,7 +28,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.sqrt
 
 /**
  * Live voice agent on the Gemini Live API (`gemini-live-1` or `gemini-4-live`, `BidiGenerateContent`).
@@ -52,7 +46,7 @@ class GeminiLiveClient(
     private val apiKey: String,
     private val model: String,
     private val voiceName: String,
-    /** true in Smart and Hey Jarvis modes. false in Live mode: the microphone stays open. */
+    /** Smart and wake sessions sleep after inactivity. Live keeps listening. */
     private val autoSleep: Boolean,
     private val sleepAfterMs: Long,
     private val onState: (AgentState, String?) -> Unit,
@@ -75,19 +69,20 @@ class GeminiLiveClient(
     @Volatile private var sockId = 0
     @Volatile private var setupReady = false
     @Volatile private var closed = false
-    private val pending = ArrayDeque<String>() // Messages that wait for the connection. Guarded by itself.
+    private val pending = LivePendingMessages() // Messages that wait for the connection. Guarded by itself.
     private var connectStartedAt = 0L
     private var failures = 0
     private var resumptionHandle: String? = null
     private var handleAt = 0L
     private var lastPromptTokens = 0
 
-    private var recorderJob: Job? = null
     private var watchdogJob: Job? = null
     private var audioTrack: AudioTrack? = null
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private var playThread: Thread? = null
     @Volatile private var playbackEndsAt = 0L
+    override val playbackActive get() = playQueue.isNotEmpty() ||
+        (playbackEndsAt > 0L && SystemClock.uptimeMillis() < playbackEndsAt + 350L)
 
     private var trailingFrame: Job? = null
     private var lastFrameAt = 0L
@@ -114,42 +109,72 @@ class GeminiLiveClient(
     @Volatile private var actionMode = false
     private var freshUtterance = false
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
-    @Volatile private var confirmShownAt = 0L
-    @Volatile private var confirmHeardStart = false
+    override val awaitingApproval get() = confirmBox != null
+    private val spokenApproval = LiveSpokenApproval()
     private val cancelledToolCallIds = java.util.Collections.synchronizedSet(HashSet<String>())
     @Volatile private var activeToolCallId: String? = null
 
     override fun start() {
         closed = false
-        if (!autoSleep) setMicActive(true)
+        if (!autoSleep && svc.allowHandsFree) setMicActive(true)
     }
 
     /** Opens or closes the microphone. [hold] keeps it open until [releaseHold] (push-to-talk). */
-    override fun setMicActive(active: Boolean, hold: Boolean) {
-        if (active && svc.prefs.micMode == "type") return
+    override fun setMicActive(active: Boolean, hold: Boolean) = changeMic(active, hold, null)
+
+    override fun startAfterWake(input: WakeInput) = changeMic(true, false, input)
+
+    @Synchronized
+    private fun changeMic(active: Boolean, hold: Boolean, input: WakeInput?, submitHeld: Boolean = false) {
+        val mode = svc.prefs.micMode
+        if (closed || (active && (!svc.sessionOn || mode == "type")) || (input != null && mode != "wake")) {
+            input?.close()
+            return
+        }
         holdOpen = active && hold
-        if (micStreaming == active) return
-        micStreaming = active
+        if (micStreaming == active) {
+            if (!active) synchronized(pending) { pending.mute() }
+            input?.close()
+            return
+        }
+        // Finish any pending hold under the same lock as a concurrent setupComplete flush.
+        if (!submitHeld) micStreaming = active
         lastActivityAt = SystemClock.uptimeMillis()
         if (active) {
-            svc.wake.stop() // The wake word must release the microphone first.
+            if (input == null) svc.wake.stop()
             userSpeaking = false
             actionMode = false
             stopPlayback()
+            val comm = svc.prefs.liveMicSource == "comm"
+            microphone.start(comm, input) {
+                val blocked = svc.voice.playbackActive || ((!comm || mode == "wake" || awaitingApproval) && playbackActive)
+                if (blocked && awaitingApproval) spokenApproval.interrupt()
+                blocked
+            }
             ensureConnected()
-            startMicLoop()
-            onState(AgentState.LISTENING, null)
+            onState(restState(svc), null)
             pushScreenIfChanged(force = true)
         } else {
-            recorderJob?.cancel()
-            recorderJob = null
-            send("{\"realtimeInput\":{\"audioStreamEnd\":true}}")
+            spokenApproval.mute()
+            if (awaitingApproval) svc.voice.quiet()
+            val emitted = microphone.stop()
+            synchronized(pending) {
+                if (!submitHeld) {
+                    pending.mute()
+                    send(AUDIO_END)
+                } else if (emitted && !pending.audioLost) {
+                    if (setupReady) send(AUDIO_END) else pending.submitHeld(AUDIO_END)
+                }
+                micStreaming = false
+            }
             if (!modelBusy && toolsRunning == 0) onState(AgentState.IDLE, null)
         }
     }
 
-    /** Push-to-talk released. The microphone stays open for a follow-up, then sleeps by itself. */
+    @Synchronized
     override fun releaseHold() {
+        if (!holdOpen || closed) return
+        if (!svc.allowHandsFree) return changeMic(false, false, null, submitHeld = svc.sessionOn)
         holdOpen = false
         lastActivityAt = SystemClock.uptimeMillis()
     }
@@ -157,7 +182,9 @@ class GeminiLiveClient(
     /** Sends a typed message into the live session. */
     private val intentRevision = java.util.concurrent.atomic.AtomicLong()
 
+    @Synchronized
     override fun sendText(text: String) {
+        if (closed || !svc.sessionOn) return
         intentRevision.incrementAndGet()
         recorder.begin()
         recorder.heard(text)
@@ -174,8 +201,6 @@ class GeminiLiveClient(
             .put("turnComplete", true)).toString())
         onState(AgentState.THINKING, null)
     }
-
-    override fun confirmTapped(yes: Boolean) { confirmBox?.complete(yes) }
 
     /** Sends a screen frame when the screen changed. Only while a conversation is active (maximum 1 frame a second). */
     override fun pushScreenIfChanged(force: Boolean) {
@@ -219,7 +244,7 @@ class GeminiLiveClient(
 
     override fun stopPlayback() {
         playQueue.clear()
-        playbackEndsAt = 0L
+        playbackEndsAt = if (playbackActive) SystemClock.uptimeMillis() else 0L
         runCatching {
             audioTrack?.pause()
             audioTrack?.flush()
@@ -227,11 +252,13 @@ class GeminiLiveClient(
         }
     }
 
+    @Synchronized
     override fun close() {
         closed = true
+        playQueue.clear()
         micStreaming = false
         confirmBox?.complete(false)
-        recorderJob?.cancel()
+        microphone.stop()
         watchdogJob?.cancel()
         disconnect()
         playThread?.interrupt()
@@ -243,12 +270,17 @@ class GeminiLiveClient(
 
     // ---- Connection ----
 
-    private fun send(json: String) {
+    private fun send(json: String, microphone: Boolean = false) {
         synchronized(pending) {
+            if (closed || (microphone && (!micStreaming || pending.audioLost))) return
             if (setupReady) ws?.send(json)
-            else {
-                pending.addLast(json)
-                while (pending.size > MAX_PENDING) pending.removeFirst()
+            else if (!pending.enqueue(json, microphone)) {
+                main.post {
+                    if (!closed && svc.agent.liveClient === this && pending.audioLost) {
+                        setMicActive(false)
+                        onError(Strings.of(svc, svc.prefs).getString(R.string.fault_pd64_steps))
+                    }
+                }
             }
         }
     }
@@ -258,8 +290,9 @@ class GeminiLiveClient(
         if (watchdogJob?.isActive != true) startWatchdog()
     }
 
+    @Synchronized
     private fun connect() {
-        if (closed) return
+        if (closed || ws != null) return
         val id = ++sockId
         setupReady = false
         connectStartedAt = SystemClock.uptimeMillis()
@@ -269,20 +302,31 @@ class GeminiLiveClient(
         ws = Http.cloud.newWebSocket(Request.Builder().url(url).build(), Listener(id))
     }
 
-    private fun disconnect() {
+    @Synchronized
+    private fun disconnect(retrying: Boolean = false, idleOnly: Boolean = false) {
+        // A new activation can arrive between the watchdog's check and the actual disconnect.
+        if (idleOnly && (closed || micStreaming || userSpeaking || modelBusy || toolsRunning != 0 ||
+            awaitingApproval || SystemClock.uptimeMillis() - maxOf(lastActivityAt, playbackEndsAt) <= DISCONNECT_IDLE_MS)
+        ) return
+        // Failed setup has sent no input yet. Keep the complete bounded turn for the retry.
+        val keepPending = retrying && !setupReady
         trailingFrame?.cancel()
         trailingFrame = null
         lastFrameFingerprint = 0
         sockId++ // Events of the old socket are ignored from now.
         setupReady = false
         userSpeaking = false
-        modelBusy = false
+        if (!keepPending) modelBusy = false
         lastObservedTree = null
         quietAudio.reset()
         cancelledToolCallIds.clear()
         activeToolCallId = null
-        synchronized(pending) { pending.clear() }
-        runCatching { ws?.close(1000, "idle") }
+        synchronized(pending) {
+            spokenApproval.disconnect()
+            if (!keepPending) pending.clear()
+        }
+        confirmBox?.complete(false)
+        runCatching { if (closed) ws?.cancel() else ws?.close(1000, "idle") }
         ws = null
     }
 
@@ -298,14 +342,17 @@ class GeminiLiveClient(
                     L.w(TAG, "live: no answer for ${idleFor} ms, back to ready")
                     modelBusy = false
                     main.post {
-                        if (!closed) onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                        if (!closed) onState(restState(svc), null)
                     }
                 }
                 val quiet = !userSpeaking && !modelBusy && toolsRunning == 0 && confirmBox == null
                 if (micStreaming && autoSleep && !holdOpen && quiet && idleFor > sleepAfterMs) {
                     L.i(TAG, "live: microphone sleeps after ${idleFor} ms with no activity")
                     main.post {
-                        if (closed || !micStreaming) return@post
+                        if (closed || svc.agent.liveClient !== this@GeminiLiveClient || !micStreaming ||
+                            holdOpen || userSpeaking || modelBusy || toolsRunning != 0 || awaitingApproval ||
+                            SystemClock.uptimeMillis() - maxOf(lastActivityAt, playbackEndsAt) <= sleepAfterMs
+                        ) return@post
                         setMicActive(false)
                         onMicSleep()
                     }
@@ -313,8 +360,8 @@ class GeminiLiveClient(
                 if (!micStreaming && ws != null && setupReady && quiet) {
                     if (idleFor > DISCONNECT_IDLE_MS) {
                         L.i(TAG, "live: disconnecting after ${idleFor} ms idle")
-                        disconnect()
-                    } else if (now - lastKeepAliveAt >= 50_000) {
+                        disconnect(idleOnly = true)
+                    } else if (svc.prefs.micMode != "wake" && now - lastKeepAliveAt >= 50_000) {
                         lastKeepAliveAt = now
                         send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$SILENT_FRAME_PCM\"}}}")
                     }
@@ -357,7 +404,7 @@ class GeminiLiveClient(
                 .put("parameters", JSONObject()
                     .put("type", "OBJECT")
                     .put("properties", JSONObject()
-                        .put("commands", JSONObject().put("type", "STRING").put("description", "Newline-separated PhoneDive commands.")))
+                        .put("commands", JSONObject().put("type", "STRING").put("description", "Newline-separated Android commands.")))
                     .put("required", JSONArray().put("commands"))))
             .put(JSONObject()
                 .put("name", "phone_brain")
@@ -423,9 +470,9 @@ class GeminiLiveClient(
                 L.i(TAG, "live: connected in ${now - connectStartedAt} ms ($model)")
                 initAudioOut()
                 synchronized(pending) {
+                    if (closed || id != sockId) return
                     setupReady = true
-                    for (m in pending) webSocket.send(m)
-                    pending.clear()
+                    pending.flush(micStreaming) { if (!closed && id == sockId) webSocket.send(it) }
                 }
                 pushScreenIfChanged(force = true)
                 return
@@ -438,8 +485,8 @@ class GeminiLiveClient(
             if (msg.has("goAway")) {
                 L.i(TAG, "live: server asked to reconnect (goAway)")
                 sawGoAway = true
-                val active = micStreaming || modelBusy || toolsRunning > 0
-                disconnect()
+                val active = micStreaming || pending.hasSubmittedAudio || modelBusy || toolsRunning > 0
+                disconnect(retrying = active)
                 if (active) scope.launch { delay(200); if (!closed && ws == null) connect() }
                 return
             }
@@ -450,9 +497,8 @@ class GeminiLiveClient(
                     userSpeakingSince = now
                     // An answer to the confirm card is not a new request.
                     freshUtterance = confirmBox == null
-                    // A spoken answer counts only when the user starts to speak after the question is on the screen.
-                    if (confirmBox != null && now - confirmShownAt > 500) {
-                        confirmHeardStart = true
+                    val box = confirmBox
+                    if (box != null && id == sockId && spokenApproval.geminiStart(box, now, canHearAnswer(box))) {
                         userTurn.setLength(0)
                         turnEnded = false
                         recorder.begin(isConfirmAnswer = true)
@@ -513,8 +559,12 @@ class GeminiLiveClient(
                 if (text.isNotEmpty()) {
                     onUserTranscript(text)
                     recorder.heard(text)
-                    val box = confirmBox
-                    if (box != null && confirmHeardStart) spokenAnswer(text)?.let { box.complete(it) }
+                    synchronized(this@GeminiLiveClient) {
+                        val box = confirmBox
+                        if (box != null && id == sockId && spokenApproval.geminiDeclined(box, canHearAnswer(box), text)) {
+                            box.complete(false)
+                        }
+                    }
                 }
             }
             sc.optJSONObject("outputTranscription")?.optStringOrNull("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
@@ -524,6 +574,7 @@ class GeminiLiveClient(
             }
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
+                if (!modelBusy && !awaitingApproval && toolsRunning == 0) onState(AgentState.THINKING, null)
                 modelBusy = true
                 lastActivityAt = now
                 for (i in 0 until parts.length()) {
@@ -565,7 +616,7 @@ class GeminiLiveClient(
                 recordTurn()
                 if (lastPromptTokens > 0) L.i(TAG, "live: input tokens of this turn: $lastPromptTokens")
                 if (toolsRunning == 0 && confirmBox == null) {
-                    onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                    onState(restState(svc), null)
                 }
             }
         }
@@ -582,23 +633,25 @@ class GeminiLiveClient(
 
         private fun dropped(detail: String) {
             if (id != sockId || closed || sawGoAway) return
-            val active = micStreaming || modelBusy || toolsRunning > 0
+            val active = micStreaming || pending.hasSubmittedAudio || modelBusy || toolsRunning > 0
             // The server refused the setup. The resume handle can be too old, so the next try starts a new session.
             // The system instruction still holds the conversation memory.
             if (!setupReady) resumptionHandle = null
-            disconnect()
+            val retry = active && failures < MAX_RETRIES && !detail.contains("quota", true) &&
+                !detail.contains("credits", true) && !detail.contains("API key", true) && !detail.contains("not found", true)
+            disconnect(retrying = retry)
             if (detail.isEmpty() && !active) return
             L.w(TAG, "live: connection dropped: ${detail.ifEmpty { "closed by the server" }} (active=$active)")
             if (!active) return
-            failures++
-            if (failures <= MAX_RETRIES && !detail.contains("quota", true) && !detail.contains("credits", true) &&
-                !detail.contains("API key", true) && !detail.contains("not found", true)) {
+            if (retry) {
+                failures++
                 scope.launch { delay(600L * failures); if (!closed && ws == null) connect() }
             } else {
                 failures = 0
                 resumptionHandle = null
+                val failedSocket = sockId
                 main.post {
-                    if (closed) return@post
+                    if (closed || svc.agent.liveClient !== this@GeminiLiveClient || failedSocket != sockId) return@post
                     if (micStreaming) { setMicActive(false); onMicSleep() }
                     onError("Gemini Live: ${detail.ifEmpty { "connection closed" }}")
                 }
@@ -645,7 +698,7 @@ class GeminiLiveClient(
                     activeToolCallId = id
                     val resultText = try {
                         L.i(TAG, "live: tool call: $name($args)")
-                        onState(AgentState.ACTING, name)
+                        onState(AgentState.ACTING, liveToolLabel(svc, name))
                         when (name) {
                             "read_screen" -> {
                                 val obs = svc.screen.tree()
@@ -685,8 +738,8 @@ class GeminiLiveClient(
                 toolLock.unlock()
                 tools.decrementAndGet()
                 lastActivityAt = SystemClock.uptimeMillis()
-                if (toolsRunning == 0) {
-                    onState(if (modelBusy) AgentState.THINKING else if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                if (!closed && toolsRunning == 0) {
+                    onState(if (modelBusy) AgentState.THINKING else restState(svc), null)
                 }
             }
         }
@@ -771,11 +824,17 @@ class GeminiLiveClient(
                 else -> {
                     val yolo = svc.prefs.yoloMode
                     val risk = if (yolo) null else Safety.risk(cmd, currentObs, svc)
-                    if (risk != null && !confirmRisk(risk)) {
+                    if (risk != null && !confirmRisk(risk, ActionLabel.target(cmd, currentObs))) {
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
                     if (interrupted()) break
+                    if (risk != null && !svc.stillMatchesApproval(cmd, currentObs, risk)) {
+                        svc.overlay.agentText(Strings.of(svc, svc.prefs).getString(R.string.mojo_target_changed), 3500)
+                        log += "stopped: the approved target changed. Ask again before acting."
+                        break
+                    }
+                    onState(AgentState.ACTING, ActionLabel.step(svc, cmd, currentObs))
                     val out = svc.executor.run(cmd, currentObs, allowSensitive = yolo || risk != null)
                     if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
@@ -830,23 +889,37 @@ class GeminiLiveClient(
      * A spoken "no" in any form declines. A spoken "yes" must be the full utterance and a clear yes word.
      * Words such as "install" or "send" do not count, because they are also in the request.
      */
-    private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
+    private fun canHearAnswer(box: CompletableDeferred<Boolean>) =
+        !closed && micStreaming && !svc.voice.playbackActive && !playbackActive &&
+            confirmBox === box && !box.isCompleted && svc.sessionOn && svc.agent.liveClient === this
 
-    private suspend fun confirmRisk(risk: String): Boolean {
+    private suspend fun confirmRisk(risk: String, target: String): Boolean {
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         val box = CompletableDeferred<Boolean>()
-        confirmHeardStart = false
-        confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
-        if (!micStreaming && svc.prefs.micMode != "type") setMicActive(true)
+        // A typed request never turns on the microphone. Muting invalidates this prompt's speech.
+        spokenApproval.prepare(box, micStreaming)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = 0)
-        svc.voice.sayCue(question)
-        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
-        confirmBox = null
-        svc.overlay.hideConfirm()
-        lastActivityAt = SystemClock.uptimeMillis()
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic),
+            target = target, owner = box, decide = { yes ->
+                if (confirmBox === box && !closed && svc.sessionOn && svc.agent.liveClient === this) box.complete(yes)
+            })
+        val ok = try {
+            // showConfirm posts to the same main queue. Do not arm speech before the card exists.
+            main.post {
+                if (confirmBox !== box || box.isCompleted || closed || !micStreaming) return@post
+                if (spokenApproval.presented(box, SystemClock.uptimeMillis()) &&
+                    svc.prefs.speakReplies && canHearAnswer(box)) svc.voice.sayCue(question)
+            }
+            withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
+        } finally {
+            spokenApproval.dismiss(box)
+            if (confirmBox === box) confirmBox = null
+            svc.overlay.hideConfirm(box)
+            if (!micStreaming && !closed && svc.agent.liveClient === this) svc.armWakeIfEnabled()
+            lastActivityAt = SystemClock.uptimeMillis()
+        }
         L.i(TAG, "live: confirm result: ${if (ok) "approved" else "cancelled"}")
         return ok
     }
@@ -855,7 +928,7 @@ class GeminiLiveClient(
 
     @Synchronized
     private fun initAudioOut() {
-        if (audioTrack != null) return
+        if (closed || audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val comm = svc.prefs.liveMicSource == "comm"
@@ -891,74 +964,21 @@ class GeminiLiveClient(
         playQueue.offer(bytes)
     }
 
-    // ---- Audio in ----
-
-    @SuppressLint("MissingPermission")
-    private fun startMicLoop() {
-        recorderJob?.cancel()
-        recorderJob = scope.launch {
-            val rate = 16000
-            val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val chunkBytes = 3200 // 100 ms of 16 kHz 16-bit mono PCM
-            var rec: AudioRecord? = null
-            // "comm": VOICE_COMMUNICATION, with echo cancellation from the phone, but a low level for far speech.
-            // "mic": the plain microphone at full level. The app then mutes the stream while the model speaks.
-            val comm = svc.prefs.liveMicSource == "comm"
-            val source = if (comm) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
-            // The wake word can hold the microphone for a moment. Try again a few times.
-            for (attempt in 0 until 6) {
-                val candidate = runCatching {
-                    AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 4))
-                }.getOrNull()
-                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
-                runCatching { candidate?.release() }
-                delay(150)
+    private val microphone = LiveMicrophone(
+        scope = scope,
+        rate = 16_000,
+        onRms = onRms,
+        onPcm = { pcm ->
+            val b64 = Base64.encodeToString(pcm, Base64.NO_WRAP)
+            send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$b64\"}}}", microphone = true)
+        },
+        onFailure = {
+            if (!closed && svc.agent.liveClient === this) {
+                setMicActive(false)
+                onError(Strings.of(svc, svc.prefs).getString(R.string.voice_mic_unavailable))
             }
-            if (rec == null) {
-                main.post { setMicActive(false, false); onError("Could not open microphone for Live mode") }
-                return@launch
-            }
-            val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-            val ns = if (comm && NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-            L.i(TAG, "live: microphone open (source=${if (comm) "comm" else "mic"})")
-            val buf = ByteArray(chunkBytes)
-            var peak = 0.0
-            var lastLogAt = SystemClock.uptimeMillis()
-            try {
-                rec.startRecording()
-                while (isActive && !closed && micStreaming) {
-                    val n = rec.read(buf, 0, buf.size)
-                    if (n <= 0) continue
-                    var sumSq = 0.0
-                    var i = 0
-                    while (i + 1 < n) {
-                        val s = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble()
-                        sumSq += s * s
-                        i += 2
-                    }
-                    val rms = sqrt(sumSq / (n / 2).coerceAtLeast(1))
-                    if (rms > peak) peak = rms
-                    onRms((rms / 900.0).toFloat().coerceIn(0f, 10f))
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastLogAt > 5000) {
-                        L.d(TAG, "live: mic peak rms ${peak.toInt()} in the last 5 s (speaking=$userSpeaking, model busy=$modelBusy)")
-                        peak = 0.0
-                        lastLogAt = now
-                    }
-                    // With no echo cancellation, the model must not hear its own voice from the speaker.
-                    if (!comm && now < playbackEndsAt + 350) continue
-                    val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
-                    send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$b64\"}}}")
-                }
-            } finally {
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-            }
-        }
-    }
+        },
+    )
 
     companion object {
         private const val TAG = "PhoneDiveLive"
@@ -966,7 +986,7 @@ class GeminiLiveClient(
         private const val HANDLE_MAX_AGE_MS = 30 * 60_000L
         private const val CONFIRM_TIMEOUT_MS = 30_000L
         private const val MAX_RETRIES = 2
-        private const val MAX_PENDING = 80
+        private const val AUDIO_END = "{\"realtimeInput\":{\"audioStreamEnd\":true}}"
         private val SILENT_FRAME_PCM = Base64.encodeToString(ByteArray(3200), Base64.NO_WRAP)
         private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
     }

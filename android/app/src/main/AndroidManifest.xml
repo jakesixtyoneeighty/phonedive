@@ -41,7 +41,7 @@
         <activity android:name=".SpeedCheckActivity" android:exported="false"
             android:windowSoftInputMode="adjustResize"/>
 
-        <!-- Text Selection Menu ("Ask PhoneDive") from any app -->
+        <!-- Text Selection Menu ("Ask Mojo") from any app -->
         <activity android:name=".TextActionActivity" android:exported="true"
             android:label="@string/text_action_label"
             android:theme="@style/Theme.PhoneDive.Dialog"
@@ -65,7 +65,7 @@
 
         <!-- Quick Settings Tile -->
         <service android:name=".StartTile" android:exported="true" android:label="@string/app_name"
-            android:icon="@android:drawable/ic_btn_speak_now"
+            android:icon="@drawable/ic_mojo_status"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true"/>
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
@@ -92,11 +92,10 @@
             </intent-filter>
         </service>
 
-        <!-- Home Screen Widget -->
-        <receiver android:name=".PhoneDiveWidget" android:exported="true" android:label="@string/app_name">
+        <!-- The system sends updates. Only our immutable widget PendingIntent should start the mic. -->
+        <receiver android:name=".PhoneDiveWidget" android:exported="false" android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
-                <action android:name="app.phonedive.WIDGET_TAP"/>
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_phonedive"/>
         </receiver>

@@ -8,13 +8,14 @@ import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
 
-/** Home screen widget: 1 tap to summon PhoneDive listening immediately. */
+/** Home screen widget: Open the configured input mode from the launcher. */
 class PhoneDiveWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         val res = Strings.of(context, Prefs(context))
         for (id in ids) {
             val views = RemoteViews(context.packageName, R.layout.widget_phonedive)
-            views.setTextViewText(R.id.widget_label, res.getString(R.string.widget_ask_phonedive))
+            views.setTextViewText(R.id.widget_label, res.getString(R.string.app_name))
+            views.setContentDescription(R.id.widget_root, res.getString(R.string.widget_ask_phonedive))
             val intent = Intent(context, PhoneDiveWidget::class.java).apply { action = ACTION_TAP }
             val pi = PendingIntent.getBroadcast(
                 context, id, intent,

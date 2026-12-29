@@ -9,6 +9,16 @@ import org.junit.Test
 
 class ModelPromptsTest {
     @Test
+    fun allProvidersIdentifyTheAssistantAsMojo() {
+        val prompts = ModelPromptProfile.entries.map { ModelPrompts.systemPrompt(it) } +
+            SkydiveInstructions.build(720, 1280)
+        for (prompt in prompts) {
+            assertTrue(prompt.contains("You are Mojo,"))
+            assertFalse(prompt.contains("PhoneDive"))
+        }
+    }
+
+    @Test
     fun allSixProfilesProduceDistinctAndroidPromptsWithoutIosLeakage() {
         val prompts = ModelPromptProfile.entries.associateWith {
             ModelPrompts.systemPrompt(it, languageMode = "en", quietAfterActions = true)

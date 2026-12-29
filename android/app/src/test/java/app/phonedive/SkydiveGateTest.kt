@@ -12,15 +12,15 @@ class SkydiveGateTest {
     private val own = "app.phonedive"
 
     @Test
-    fun opensAnotherAppFromPhoneDive() {
+    fun opensAnotherAppFromHeyMojo() {
         assertNull(SkydiveGate.target(own, own, leaves = true))
         assertNull(SkydiveGate.target(null, own, leaves = true))
         assertNull(SkydiveGate.target("com.android.systemui", own, leaves = true))
     }
 
     @Test
-    fun neverTapsPhoneDiveOrTheSystem() {
-        assertEquals("PhoneDive itself is in front", SkydiveGate.target(own, own, leaves = false))
+    fun neverTapsHeyMojoOrTheSystem() {
+        assertEquals("Hey Mojo itself is in front", SkydiveGate.target(own, own, leaves = false))
         assertNotNull(SkydiveGate.target("com.android.systemui", own, leaves = false))
         assertNotNull(SkydiveGate.target(null, own, leaves = false))
         assertNull(SkydiveGate.target("com.canva.editor", own, leaves = false))

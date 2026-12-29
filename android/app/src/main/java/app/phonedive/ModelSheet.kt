@@ -1,11 +1,8 @@
 package app.phonedive
 
 import android.app.Activity
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.text.InputType
-import android.text.TextUtils
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -13,21 +10,31 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupWindow
-import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.doOnLayout
+import androidx.core.widget.NestedScrollView
+import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** One row in a [showChoices] menu. */
-class Choice(val title: String, val detail: String = "", val icon: Int = 0, val selected: Boolean = false, val pick: () -> Unit)
-
-private fun Activity.px(v: Float) = (v * resources.displayMetrics.density).toInt()
+class Choice(
+    val title: String,
+    val detail: String = "",
+    val icon: Int = 0,
+    val selected: Boolean = false,
+    val enabled: Boolean = true,
+    val pick: () -> Unit,
+)
 
 fun Activity.iconView(res: Int, tint: Int) = ImageView(this).apply {
     setImageResource(res)
@@ -46,81 +53,210 @@ fun EditText.maskSecret() {
     transformationMethod = PasswordTransformationMethod.getInstance()
 }
 
-/** A rounded menu next to [anchor]. The active row has a check mark. */
-fun Activity.showChoices(anchor: View, choices: List<Choice>) {
-    val d = resources.displayMetrics.density
-    val list = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        layoutDirection = anchor.layoutDirection
-        setPadding(px(6f), px(6f), px(6f), px(6f))
-    }
-    val scroll = ScrollView(this).apply {
-        isVerticalScrollBarEnabled = false
-        addView(list)
-    }
-    val width = px(if (choices.any { it.detail.isNotEmpty() }) 292f else 232f)
-    val popup = PopupWindow(scroll, width, WindowManager.LayoutParams.WRAP_CONTENT, true).apply {
-        // The popup casts its shadow from the outline of this background.
-        setBackgroundDrawable(diveCardDrawable(d, 24f, 0x1F0C1E38, Color.WHITE))
-        elevation = 18f * d
-        isOutsideTouchable = true
-    }
-    var checkedRow: View? = null
-    for (choice in choices) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = px(48f)
-            setPadding(px(12f), px(9f), px(12f), px(9f))
-            if (choice.selected) background = GradientDrawable().apply { cornerRadius = 18f * d; setColor(0x16218DFA) }
-            isSelected = choice.selected
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                popup.dismiss()
-                choice.pick()
-            }
-        }
-        if (choice.icon != 0) {
-            row.addView(iconView(choice.icon, if (choice.selected) DivePalette.SKY_DEEP else DivePalette.DETAIL),
-                LinearLayout.LayoutParams(px(20f), px(20f)).apply { marginEnd = px(12f) })
-        }
-        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(TextView(this).apply {
-            text = choice.title
-            textAlignment = View.TEXT_ALIGNMENT_VIEW_START // a Latin name in an Arabic row
-            textSize = 15f
-            setTextColor(DivePalette.INK)
-            setTypeface(typeface, if (choice.selected) Typeface.BOLD else Typeface.NORMAL)
-        })
-        if (choice.detail.isNotEmpty()) texts.addView(TextView(this).apply {
-            text = choice.detail
-            textSize = 12.5f
-            setTextColor(DivePalette.DETAIL)
-        })
-        row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-        if (choice.selected) {
-            checkedRow = row
-            row.addView(iconView(R.drawable.ic_check, DivePalette.SKY_DEEP), LinearLayout.LayoutParams(px(20f), px(20f)).apply { marginStart = px(8f) })
-        }
-        list.addView(row, LinearLayout.LayoutParams(-1, -2))
-    }
-    scroll.measure(
-        View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-    )
-    popup.height = scroll.measuredHeight.coerceAtMost(px(380f))
-    scroll.post { checkedRow?.let { scroll.scrollTo(0, (it.top - px(120f)).coerceAtLeast(0)) } }
-    // Center the menu on the chip, but keep a margin to the screen edges.
-    val at = IntArray(2).also(anchor::getLocationInWindow)
-    val margin = px(12f)
-    val left = (at[0] + (anchor.width - width) / 2).coerceIn(margin, (anchor.rootView.width - width - margin).coerceAtLeast(margin))
-    popup.showAsDropDown(anchor, left - at[0], px(6f), Gravity.LEFT)
+private fun Activity.pickerText(label: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+    text = label
+    textAlignment = View.TEXT_ALIGNMENT_VIEW_START // Latin provider names still align with Arabic labels.
+    textSize = size
+    setTextColor(color)
+    setTypeface(MojoType.body, if (bold) Typeface.BOLD else Typeface.NORMAL)
 }
 
-/**
- * Picks the assistant: providers on the side, the models of one provider, and the reasoning level.
- * A provider with no account shows its sign-in here, so the choice never sends the user back to setup.
- */
+/** One TalkBack target, including both the name and explanation. Never truncate a model name. */
+private fun Activity.pickerRow(
+    choice: Choice,
+    opensPage: Boolean = false,
+    beforePick: (() -> Unit)? = null,
+) = object : LinearLayout(this) {
+    override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
+}.apply {
+    orientation = LinearLayout.HORIZONTAL
+    gravity = Gravity.CENTER_VERTICAL
+    minimumHeight = dip(56)
+    setPaddingRelative(dip(MojoSize.GAP), dip(10), dip(10), dip(10))
+    isSelected = choice.selected
+    isScreenReaderFocusable = true
+    isFocusable = true
+    isEnabled = choice.enabled
+    background = if (choice.selected) {
+        mojoButton(MojoPalette.FIELD, stroke = MojoPalette.SIGNAL)
+    } else mojoButton(MojoPalette.SHEET)
+    if (choice.icon != 0) {
+        addView(iconView(choice.icon, if (choice.enabled) MojoPalette.PAPER else MojoPalette.SECONDARY),
+            LinearLayout.LayoutParams(dip(22), dip(22)).apply { marginEnd = dip(14) })
+    }
+    val texts = LinearLayout(this@pickerRow).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(pickerText(choice.title, MojoType.BODY, if (choice.enabled) MojoPalette.PAPER else MojoPalette.SECONDARY, choice.selected))
+        if (choice.detail.isNotBlank()) {
+            addView(pickerText(choice.detail, MojoType.DETAIL, MojoPalette.SECONDARY),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dip(3) })
+        }
+    }
+    addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+    if (choice.selected) {
+        addView(iconView(R.drawable.ic_check, MojoPalette.PAPER),
+            LinearLayout.LayoutParams(dip(24), dip(24)).apply { marginStart = dip(8) })
+    }
+    if (opensPage) {
+        addView(iconView(R.drawable.ic_expand, MojoPalette.SECONDARY).apply {
+            rotation = if (window.decorView.layoutDirection == View.LAYOUT_DIRECTION_RTL) 90f else -90f
+        }, LinearLayout.LayoutParams(dip(24), dip(24)).apply { marginStart = dip(4) })
+    }
+    if (choice.enabled) setOnClickListener {
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        beforePick?.invoke()
+        choice.pick()
+    }
+}
+
+private fun Activity.pickerButton(label: String, onClick: () -> Unit) = Button(this).apply {
+    text = label
+    textSize = MojoType.BODY
+    isAllCaps = false
+    typeface = MojoType.strong
+    setTextColor(MojoPalette.PAPER)
+    backgroundTintList = null
+    stateListAnimator = null
+    elevation = 0f
+    textAlignment = View.TEXT_ALIGNMENT_CENTER
+    gravity = Gravity.CENTER
+    minHeight = dip(MojoSize.TARGET)
+    minWidth = dip(MojoSize.TARGET)
+    background = mojoButton(MojoPalette.FILL)
+    setPadding(dip(14), dip(8), dip(14), dip(8))
+    isFocusable = true
+    setOnClickListener { onClick() }
+}
+
+/** The header stays in reach even when long descriptions or the keyboard shrink the list. */
+private class PickerSheet(private val activity: Activity, direction: Int = activity.window.decorView.layoutDirection) {
+    val dialog = BottomSheetDialog(activity)
+    val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private val scroll = NestedScrollView(activity).apply { addView(body) }
+    private val title = activity.pickerText("", MojoType.SECTION, MojoPalette.PAPER).apply {
+        typeface = MojoType.headline
+        isAccessibilityHeading = true
+    }
+    private var previous: (() -> Unit)? = null
+    private val back = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() { previous?.invoke() }
+    }
+    private val navigate = ImageButton(activity).apply {
+        setColorFilter(MojoPalette.PAPER)
+        backgroundTintList = null
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        isFocusable = true
+        setPadding(activity.dip(10), activity.dip(10), activity.dip(10), activity.dip(10))
+        background = activity.mojoButton(MojoPalette.SHEET)
+        setOnClickListener { previous?.invoke() ?: dialog.dismiss() }
+    }
+    private val stop = activity.pickerButton(activity.getString(R.string.notif_action_end)) {
+        AgentService.instance?.endSession("picker")
+        dialog.dismiss()
+    }.apply {
+        contentDescription = activity.getString(R.string.btn_stop_session)
+        minWidth = activity.dip(72)
+    }
+    private val panel = object : LinearLayout(activity) {
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus) refreshStop()
+        }
+    }.apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = direction
+        val gap = activity.dip(MojoSize.GAP)
+        setPadding(gap, gap, gap, gap)
+        addView(LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(navigate, LinearLayout.LayoutParams(activity.dip(MojoSize.TARGET), activity.dip(MojoSize.TARGET)))
+            addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginStart = activity.dip(4)
+                marginEnd = activity.dip(8)
+            })
+            addView(stop)
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.dip(10) })
+        addView(View(activity).apply { setBackgroundColor(MojoPalette.LINE) }, LinearLayout.LayoutParams(-1, activity.dip(1)))
+        addView(scroll, LinearLayout.LayoutParams(-1, -2, 1f).apply { topMargin = activity.dip(8) })
+        setOnApplyWindowInsetsListener { view, insets ->
+            // Material adds system bar padding to the parent. Reserve only the remaining IME area here.
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom
+            val extra = (maxOf(bars.bottom, keyboard) - (view.parent as View).paddingBottom).coerceAtLeast(0)
+            view.setPadding(gap, gap, gap, gap + extra)
+            insets
+        }
+    }
+
+    fun show() {
+        // Keep a draft, but don't let its editor reopen the IME behind a second picker.
+        (activity.currentFocus as? EditText)?.let {
+            it.clearFocus()
+            activity.window.insetsController?.hide(WindowInsets.Type.ime())
+        }
+        dialog.setProtections(emptyList())
+        dialog.setContentView(panel)
+        // Material installs its own surface at first layout.
+        (panel.parent as View).doOnLayout { container ->
+            container.backgroundTintList = null
+            container.background = mojoShape(container.resources.displayMetrics.density, MojoPalette.SHEET).apply {
+                val r = activity.dip(18).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+        }
+        dialog.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
+        )
+        dialog.behavior.apply {
+            val window = activity.windowManager.currentWindowMetrics
+            val top = window.windowInsets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()).top
+            maxHeight = window.bounds.height() - top - activity.dip(MojoSize.GAP)
+            skipCollapsed = true
+            state = BottomSheetBehavior.STATE_EXPANDED
+        }
+        dialog.show()
+        dialog.onBackPressedDispatcher.addCallback(dialog, back)
+    }
+
+    fun page(heading: String, onBack: (() -> Unit)? = null) {
+        if (dialog.isShowing) dialog.window?.insetsController?.hide(WindowInsets.Type.ime())
+        body.removeAllViews()
+        scroll.scrollTo(0, 0)
+        title.text = heading
+        panel.accessibilityPaneTitle = heading
+        previous = onBack
+        back.isEnabled = onBack != null
+        val rtl = panel.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        navigate.contentDescription = activity.getString(if (onBack == null) R.string.picker_close else R.string.step_back)
+        navigate.setImageResource(if (onBack == null) R.drawable.ic_close else R.drawable.ic_expand)
+        navigate.rotation = if (onBack == null) 0f else if (rtl) -90f else 90f
+        refreshStop()
+    }
+
+    fun choices(rows: List<Choice>, closeOnPick: Boolean = true) {
+        for (choice in rows) {
+            val row = activity.pickerRow(choice, beforePick = if (closeOnPick) dialog::dismiss else null)
+            body.addView(row)
+            if (choice.selected) row.doOnLayout {
+                if (row.bottom > scroll.height) scroll.scrollTo(0, (row.top - scroll.height / 3).coerceAtLeast(0))
+            }
+        }
+    }
+
+    private fun refreshStop() {
+        stop.visibility = if (AgentService.instance?.sessionOn == true) View.VISIBLE else View.GONE
+    }
+}
+
+fun Activity.showChoices(anchor: View, choices: List<Choice>, heading: String = getString(R.string.picker_options)) {
+    PickerSheet(this, anchor.layoutDirection).apply {
+        page(heading)
+        this.choices(choices)
+        show()
+    }
+}
+
+/** Browse providers without changing the active account until a model or setting is chosen. */
 class ModelSheet(
     private val activity: Activity,
     private val prefs: Prefs,
@@ -132,105 +268,61 @@ class ModelSheet(
     private val onMoreSettings: () -> Unit,
 ) {
     private val d = activity.resources.displayMetrics.density
-    private fun dp(v: Float) = (v * d).toInt()
     private fun str(id: Int, vararg args: Any) = activity.getString(id, *args)
 
-    private val dialog = BottomSheetDialog(activity)
-    private val rail = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-    private val detail = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+    private val sheet = PickerSheet(activity)
+    private val dialog get() = sheet.dialog
     private var shown = prefs.provider
+    private var browsing = true
     private var busy = false
     private var error = ""
 
     fun show() {
-        val railScroll = ScrollView(activity).apply { isVerticalScrollBarEnabled = false; addView(rail) }
-        val columns = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(railScroll, LinearLayout.LayoutParams(dp(82f), -1))
-            addView(View(activity).apply { setBackgroundColor(DivePalette.HAIRLINE) }, LinearLayout.LayoutParams(dp(1f), -1))
-            addView(detail, LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = dp(14f) })
-        }
-        val fullHeight = (activity.resources.displayMetrics.heightPixels * 0.6f).toInt().coerceAtMost(dp(500f))
-        val sheet = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = activity.window.decorView.layoutDirection
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(DivePalette.SKY_CALM_TOP, 0xFFF8FCFF.toInt(), Color.WHITE),
-            ).apply { val r = 32f * d; cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f) }
-            setPadding(dp(12f), dp(10f), dp(16f), dp(12f))
-            addView(View(activity).apply {
-                background = GradientDrawable().apply { cornerRadius = 99f * d; setColor(0x330C1E38) }
-            }, LinearLayout.LayoutParams(dp(38f), dp(4f)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12f) })
-            addView(columns, LinearLayout.LayoutParams(-1, fullHeight))
-            setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom
-                // The window already ends above the keyboard, so the sheet must not add that height again.
-                v.setPadding(dp(12f), dp(10f), dp(16f), dp(12f) + if (keyboard > 0) 0 else bars.bottom)
-                val room = activity.window.decorView.height - bars.top - maxOf(bars.bottom, keyboard) - dp(60f)
-                val height = fullHeight.coerceAtMost(room.coerceAtLeast(dp(200f)))
-                if (columns.layoutParams.height != height) columns.layoutParams = columns.layoutParams.apply { this.height = height }
-                insets
+        renderProviders()
+        sheet.show()
+    }
+
+    private fun renderProviders() {
+        browsing = true
+        sheet.page(str(R.string.setup_step_ai))
+        for (provider in Assistants.all) {
+            val active = provider.id == prefs.provider
+            val model = if (active && prefs.hasActiveCredentials) Assistants.currentName(prefs) else ""
+            val choice = Choice(provider.title, model.takeUnless { it == provider.title }.orEmpty(), provider.icon, selected = active) {
+                shown = provider.id
+                error = ""
+                renderDetail()
             }
-        }
-        dialog.setContentView(sheet)
-        (sheet.parent as View).setBackgroundColor(Color.TRANSPARENT)
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        dialog.behavior.skipCollapsed = true
-        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
-        render()
-        dialog.show()
-    }
-
-    private fun render() {
-        renderRail()
-        renderDetail()
-    }
-
-    private fun renderRail() {
-        rail.removeAllViews()
-        for (p in Assistants.all) {
-            val open = p.id == shown
-            val active = p.id == prefs.provider
-            rail.addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                minimumHeight = dp(56f)
-                contentDescription = p.title
-                isSelected = open
-                if (open) background = diveCardDrawable(d, 18f, 0x55218DFA, Color.WHITE)
-                addView(activity.iconView(p.icon, if (open || active) DivePalette.SKY_DEEP else DivePalette.DETAIL),
-                    LinearLayout.LayoutParams(dp(22f), dp(22f)))
-                addView(TextView(activity).apply {
-                    text = p.railTitle
-                    textSize = 10.5f
-                    maxLines = 1
-                    setTextColor(if (open) DivePalette.INK else DivePalette.DETAIL)
-                    setTypeface(typeface, if (open) Typeface.BOLD else Typeface.NORMAL)
-                }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(3f) })
-                setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    shown = p.id
-                    error = ""
-                    render()
-                }
-            }, LinearLayout.LayoutParams(dp(74f), dp(56f)).apply { bottomMargin = dp(4f) })
+            sheet.body.addView(activity.pickerRow(choice, opensPage = true))
         }
     }
 
     private fun renderDetail() {
-        detail.removeAllViews()
-        val p = Assistants.provider(shown)
+        browsing = false
+        val provider = Assistants.provider(shown)
         val connected = prefs.hasCredentialsFor(shown)
-        detail.addView(text(p.title, 19f, DivePalette.INK, bold = true))
-        detail.addView(text(str(ABOUT.getValue(shown)), 13f, DivePalette.DETAIL),
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2f); bottomMargin = dp(12f) })
+        sheet.page(provider.title, ::renderProviders)
+        val body = sheet.body
+        body.addView(activity.pickerText(str(ABOUT.getValue(provider.id)), MojoType.BODY, MojoPalette.PAPER), noteParams())
+        if (provider.live) {
+            body.addView(activity.pickerText(str(R.string.picker_live_disclosure), MojoType.DETAIL, MojoPalette.SECONDARY), noteParams())
+        }
+        if (error.isNotEmpty()) body.addView(activity.pickerText(error, MojoType.BODY, MojoPalette.ALERT).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }, noteParams())
+        if (connected) {
+            addModels(body)
+            addOptions(body)
+        } else {
+            addConnect(body)
+        }
+    }
 
-        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        detail.addView(ScrollView(activity).apply { isVerticalScrollBarEnabled = false; addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        if (connected) addModels(body) else addConnect(body)
-        if (connected) addOptions()
+    private fun noteParams() = LinearLayout.LayoutParams(-1, -2).apply {
+        marginStart = activity.dip(MojoSize.GAP)
+        marginEnd = activity.dip(MojoSize.GAP)
+        topMargin = activity.dip(4)
+        bottomMargin = activity.dip(10)
     }
 
     private fun addModels(body: LinearLayout) {
@@ -256,7 +348,8 @@ class ModelSheet(
                 val info = prefs.openrouterModels.firstOrNull { it.id == saved }
                 body.addView(modelRow(info?.name ?: Assistants.displayName("openrouter", saved), "", current == saved) { choose(saved) })
             }
-            body.addView(link(str(R.string.sheet_all_models)) {
+            val browse = if (prefs.provider == shown) R.string.sheet_all_models else R.string.picker_switch_models
+            body.addView(link(str(browse)) {
                 Assistants.activate(prefs, "openrouter")
                 AgentService.instance?.applySettings()
                 onChanged()
@@ -277,48 +370,34 @@ class ModelSheet(
         dialog.dismiss()
     }
 
-    private fun modelRow(name: String, note: String, selected: Boolean, onClick: () -> Unit) = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(50f)
-        setPadding(dp(14f), dp(9f), dp(12f), dp(9f))
-        isSelected = selected
-        background = if (selected) diveCardDrawable(d, 18f, 0x66218DFA, Color.WHITE) else null
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4f) }
-        val texts = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(text(name, 15f, DivePalette.INK, bold = selected))
-        if (note.isNotBlank()) texts.addView(text(note, 12f, DivePalette.DETAIL).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
-        addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-        if (selected) addView(activity.iconView(R.drawable.ic_check, DivePalette.SKY_DEEP), LinearLayout.LayoutParams(dp(20f), dp(20f)))
-        setOnClickListener { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onClick() }
-    }
+    private fun modelRow(name: String, note: String, selected: Boolean, onClick: () -> Unit) =
+        activity.pickerRow(Choice(name, note, selected = selected, pick = onClick))
 
-    /** The reasoning row and the way to the full settings. */
-    private fun addOptions() {
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = diveCardDrawable(d, 20f, 0x140C1E38, Color.WHITE)
-        }
+    private fun addOptions(body: LinearLayout) {
+        body.addView(View(activity).apply { setBackgroundColor(MojoPalette.LINE) },
+            LinearLayout.LayoutParams(-1, activity.dip(1)).apply { topMargin = activity.dip(8); bottomMargin = activity.dip(8) })
         reasoning()?.let { (value, choices) ->
-            card.addView(optionRow(str(R.string.label_reasoning), value) { row -> activity.showChoices(row, choices) })
-            card.addView(View(activity).apply { setBackgroundColor(DivePalette.HAIRLINE) },
-                LinearLayout.LayoutParams(-1, dp(1f)).apply { marginStart = dp(14f); marginEnd = dp(14f) })
+            val label = str(R.string.label_reasoning)
+            body.addView(activity.pickerRow(Choice(label, value) {
+                sheet.page(label, ::renderDetail)
+                sheet.choices(choices, closeOnPick = false)
+            }, opensPage = true))
         }
-        card.addView(optionRow(str(R.string.sheet_more_settings), "") { Assistants.activate(prefs, shown); onChanged(); dialog.dismiss(); onMoreSettings() })
-        detail.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8f) })
+        body.addView(moreSettings())
     }
 
-    private fun optionRow(title: String, value: String, onClick: (View) -> Unit) = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(48f)
-        setPadding(dp(14f), dp(6f), dp(12f), dp(6f))
-        addView(text(title, 14f, DivePalette.INK), LinearLayout.LayoutParams(0, -2, 1f))
-        if (value.isNotEmpty()) addView(text(value, 14f, DivePalette.DETAIL))
-        addView(activity.iconView(R.drawable.ic_expand, DivePalette.DETAIL).apply {
-            if (value.isEmpty()) rotation = if (layoutDirection == View.LAYOUT_DIRECTION_RTL || activity.window.decorView.layoutDirection == View.LAYOUT_DIRECTION_RTL) 90f else -90f
-        }, LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginStart = dp(4f) })
-        setOnClickListener { onClick(this) }
+    private fun moreSettings(): View {
+        val label = if (prefs.provider == shown) str(R.string.sheet_more_settings)
+            else str(R.string.picker_switch_settings, Assistants.provider(shown).title)
+        return link(label) {
+            if (prefs.provider != shown) {
+                Assistants.activate(prefs, shown)
+                AgentService.instance?.applySettings()
+            }
+            onChanged()
+            dialog.dismiss()
+            onMoreSettings()
+        }
     }
 
     /** The current level and the menu for it, or null for a provider with no such setting. */
@@ -367,10 +446,19 @@ class ModelSheet(
         when (shown) {
             "skydive" -> body.addView(signIn { skydiveAuth.signIn(activity) })
             "chatgpt" -> body.addView(signIn { chatGptAuth.signIn(activity) })
-            "claude" -> body.addView(link(str(R.string.sheet_more_settings)) { Assistants.activate(prefs, shown); onChanged(); dialog.dismiss(); onMoreSettings() })
+            "claude" -> body.addView(moreSettings())
             else -> addKeyField(body)
         }
-        if (error.isNotEmpty()) body.addView(text(error, 12.5f, DivePalette.CORAL_DEEP), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8f) })
+    }
+
+    /** Auth errors may contain a server response. Show the recovery action, never that response. */
+    private fun authError(provider: String, cause: Exception): String {
+        if (provider == "chatgpt" && prefs.chatGptSignedIn) return str(R.string.picker_refresh_models)
+        return str(when (SessionFault.classify(provider, cause.message.orEmpty()).code) {
+            60 -> R.string.fault_pd60_steps
+            65 -> R.string.fault_pd65_steps
+            else -> R.string.picker_sign_in_error
+        })
     }
 
     private fun signIn(run: suspend () -> Unit) = primary(str(if (busy) R.string.sheet_opening else R.string.sheet_sign_in)) {
@@ -380,72 +468,97 @@ class ModelSheet(
         error = ""
         renderDetail()
         scope.launch {
-            val failure = runCatching { run() }.exceptionOrNull()
-            busy = false
-            if (failure != null && shown == target) error = failure.message ?: failure.javaClass.simpleName
+            try {
+                run()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (shown == target) error = authError(target, failure)
+            } finally {
+                busy = false
+            }
             onChanged()
-            if (dialog.isShowing) render()
+            if (dialog.isShowing) {
+                // A late response must not replace another provider's partially typed key.
+                if (browsing) renderProviders()
+                else if (shown == target || (shown in setOf("skydive", "chatgpt") && !prefs.hasCredentialsFor(shown))) renderDetail()
+            }
         }
-    }
+    }.apply { isEnabled = !busy }
 
     private fun addKeyField(body: LinearLayout) {
-        val hint = when (shown) {
+        val target = shown
+        val hint = when (target) {
             "openai_realtime" -> R.string.hint_openai_key
             "openrouter" -> R.string.hint_openrouter_key
             "deepseek" -> R.string.hint_deepseek_key
             else -> R.string.hint_gemini_key
         }
         val field = EditText(activity).apply {
-            this.hint = str(hint)
+            id = View.generateViewId()
             isSingleLine = true
-            textSize = 14f
-            setTextColor(DivePalette.INK)
-            setHintTextColor(DivePalette.MUTED)
-            setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
-            background = diveCardDrawable(d, 16f, 0x260C1E38, Color.WHITE)
+            textSize = MojoType.BODY
+            minHeight = activity.dip(52)
+            setTextColor(MojoPalette.PAPER)
+            setPadding(activity.dip(14), activity.dip(MojoSize.GAP), activity.dip(14), activity.dip(MojoSize.GAP))
+            background = mojoShape(d, MojoPalette.CANVAS, stroke = MojoPalette.SECONDARY)
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            isSaveEnabled = false
             maskSecret()
         }
-        body.addView(field, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10f) })
-        body.addView(primary(str(R.string.btn_save)) {
+        body.addView(activity.pickerText(str(hint), MojoType.BODY, MojoPalette.PAPER, true).apply { labelFor = field.id }, noteParams())
+        body.addView(field, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.dip(MojoSize.GAP) })
+        val message = activity.pickerText(str(R.string.picker_save_error), MojoType.DETAIL, MojoPalette.ALERT).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        body.addView(message, noteParams())
+        val save = primary(str(R.string.btn_save)) {
             val key = field.text.toString().trim()
-            if (key.isEmpty()) return@primary
-            when (shown) {
-                "openai_realtime" -> prefs.openaiKey = key
-                "openrouter" -> prefs.openrouterKey = key
-                "deepseek" -> prefs.deepseekKey = key
-                else -> prefs.geminiKey = key
+            if (key.isEmpty() || shown != target) return@primary
+            try {
+                when (target) {
+                    "openai_realtime" -> prefs.openaiKey = key
+                    "openrouter" -> prefs.openrouterKey = key
+                    "deepseek" -> prefs.deepseekKey = key
+                    "gemini_live", "gemini_flash" -> prefs.geminiKey = key
+                    else -> return@primary
+                }
+            } catch (_: Exception) {
+                message.visibility = View.VISIBLE
+                return@primary
             }
+            field.text.clear()
             onChanged()
-            render()
-        })
+            renderDetail()
+        }
+        fun updateSave() {
+            val ready = field.text.isNotBlank()
+            if (save.isEnabled == ready) return
+            save.isEnabled = ready
+            save.background = activity.mojoButton(if (ready) MojoPalette.FILL else MojoPalette.FIELD)
+            save.setTextColor(if (save.isEnabled) MojoPalette.PAPER else MojoPalette.SECONDARY)
+        }
+        field.doAfterTextChanged {
+            message.visibility = View.GONE
+            updateSave()
+        }
+        field.setOnEditorActionListener { _, action, _ ->
+            if (action != EditorInfo.IME_ACTION_DONE) false else {
+                if (save.isEnabled) save.performClick()
+                true
+            }
+        }
+        updateSave()
+        body.addView(save)
     }
 
-    private fun primary(label: String, onClick: () -> Unit) = TextView(activity).apply {
-        text = label
-        textSize = 15f
-        gravity = Gravity.CENTER
-        minHeight = dp(48f)
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(Color.WHITE)
-        background = diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP)
+    private fun primary(label: String, onClick: () -> Unit) = activity.pickerButton(label, onClick).apply {
         layoutParams = LinearLayout.LayoutParams(-1, -2)
-        setOnClickListener { onClick() }
     }
 
-    private fun link(label: String, onClick: () -> Unit) = text(label, 14f, DivePalette.SKY_DEEP, bold = true).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        minHeight = dp(48f)
-        setPadding(dp(14f), 0, dp(14f), 0)
-        setOnClickListener { onClick() }
-    }
-
-    private fun text(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(activity).apply {
-        text = s
-        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-        textSize = size
-        setTextColor(color)
-        if (bold) setTypeface(typeface, Typeface.BOLD)
-    }
+    private fun link(label: String, onClick: () -> Unit) =
+        activity.pickerRow(Choice(label, pick = onClick), opensPage = true)
 
     private companion object {
         val ABOUT = mapOf(

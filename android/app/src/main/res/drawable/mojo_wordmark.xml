@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="132dp" android:height="68dp" android:viewportWidth="132" android:viewportHeight="68">
+    <!-- Hand-lettered for the app. The descender turns in under the first o. -->
+    <path android:fillColor="@color/mojo_paper" android:pathData="M2,15 H15 V19 Q18,14 24,14 Q30,14 32,19 Q35,14 41,14 C48,14 51,18 51,26 V55 H37 V28 Q37,25 35,25 Q33,25 33,28 V55 H20 V28 Q20,25 18,25 Q16,25 16,28 V55 H2 Z"/>
+    <path android:fillColor="@color/mojo_paper" android:fillType="evenOdd" android:pathData="M69,14 Q85,14 85,29 V41 Q85,56 69,56 Q53,56 53,41 V29 Q53,14 69,14 Z M69,24 Q66,24 66,28 V42 Q66,46 69,46 Q72,46 72,42 V28 Q72,24 69,24 Z"/>
+    <path android:fillColor="@color/mojo_paper" android:pathData="M87,15 H100 V53 Q100,67 86,67 H79 V58 H82 Q87,58 87,53 Z"/>
+    <path android:fillColor="@color/mojo_signal" android:pathData="M87,2 H100 V12 H87 Z"/>
+    <path android:fillColor="@color/mojo_paper" android:fillType="evenOdd" android:pathData="M117,14 Q132,14 132,29 V41 Q132,56 117,56 Q102,56 102,41 V29 Q102,14 117,14 Z M117,24 Q114,24 114,28 V42 Q114,46 117,46 Q120,46 120,42 V28 Q120,24 117,24 Z"/>
+</vector>

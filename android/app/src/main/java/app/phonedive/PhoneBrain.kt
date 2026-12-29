@@ -99,7 +99,7 @@ object PhoneBrain {
 
     @Synchronized fun formatNotifications(limit: Int = 10): String {
         val list = items.take(limit)
-        if (list.isEmpty()) return if (connected) "(no recent notifications)" else "(notification access is off in PhoneDive settings)"
+        if (list.isEmpty()) return if (connected) "(no recent notifications)" else "(notification access is off in Hey Mojo settings)"
         val fmt = SimpleDateFormat("HH:mm", Locale.US)
         return list.joinToString("\n") { n ->
             "[${fmt.format(Date(n.postedAt))}] ${n.app}: ${n.title} — ${n.text}"

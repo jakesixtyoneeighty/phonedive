@@ -1,0 +1,5 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp" android:height="96dp" android:viewportWidth="128" android:viewportHeight="128">
+    <path android:fillColor="@color/mojo_paper" android:pathData="M46,42 A18,18 0,0 1,82 42 V43 H72 V47 H82 V52 H72 V56 H82 V61 H72 V65 H82 A18,18 0,0 1,46 65 H56 V61 H46 V56 H56 V52 H46 V47 H56 V43 H46 Z"/>
+    <path android:fillColor="@color/mojo_paper" android:pathData="M33,57 H40 V65 A24,24 0,0 0,88 65 V57 H95 V65 A31,31 0,0 1,68 95.74 V102 H79 V109 H49 V102 H60 V95.74 A31,31 0,0 1,33 65 Z"/>
+</vector>

@@ -45,14 +45,18 @@ object Words {
         "احذف", "احذفها", "امسح", "امسحها", "حذف", "ارسال", "كمل"
     )
 
-    /** Strict spoken confirmation for Live mode (negative always wins; accepts short natural confirmations like "اه احذفها" or "yes send it"). */
+    // A positive prefix is not enough. "Yes, but wait" and "send another message" are new instructions.
+    private val explicitActions = setOf("do it", "go ahead", "send", "send it", "delete", "delete it",
+        "confirm", "proceed", "ابعث", "ابعت", "ابعثها", "ابعتها", "ارسل", "ارسلها", "احذف", "احذفها", "امسح", "امسحها", "كمل")
+    private val affirmative = setOf("yes", "yeah", "yep", "okay", "ok", "sure", "نعم", "اه", "ايوه", "ايوا", "اكيد", "تمام", "ماشي", "موافق", "اوكي", "يلا")
+
+    /** Accept only a complete, explicit confirmation. Negative words take precedence in both languages. */
     fun strictSpokenConfirm(text: String): Boolean? {
         val t = norm(text)
         if (t.isEmpty()) return null
-        if (yesNo(t) == false) return false
+        if (yesNo(t) == false || " don t " in " $t " || " not " in " $t " || " don’t " in " $t ") return false
         if (t in strictYes) return true
-        val parts = t.split(' ')
-        if (parts.size <= 4 && parts.firstOrNull() in strictYes) return true
+        if (t.substringBefore(' ') in affirmative && t.substringAfter(' ', "") in explicitActions) return true
         return null
     }
 

@@ -9,7 +9,7 @@ class BilingualAppMatchTest {
         "Al Ameed Coffee", "Starbucks Coffee", "Caribou Coffee", "Dimitri's Coffee",
         "Almosafer", "Shawarmer", "Bank of Jordan", "Jordan Islamic Bank", "Bank al Etihad",
         "Arab Bank", "Zain Cash", "Carrefour", "McDonald's", "Mrsool", "Jahez", "Shahid",
-        "Dukkan", "CapCut", "Media", "Phone", "PhoneDive", "HungerStation", "AlRajhi"
+        "Dukkan", "CapCut", "Media", "Phone", "Hey Mojo", "HungerStation", "AlRajhi"
     ).map { it to it }
 
     @Test

@@ -1,0 +1,22 @@
+<resources>
+    <string name="overlay_mic_off">Mic off</string>
+    <string name="overlay_armed">Wake word on</string>
+    <string name="overlay_talk">Tap to talk</string>
+    <string name="overlay_mute">Mute microphone</string>
+    <string name="overlay_cancel_task">Cancel task</string>
+    <string name="overlay_save">Save recording</string>
+    <string name="overlay_stop">Stop session</string>
+    <string name="overlay_type_modes">Type a command or change microphone mode</string>
+    <string name="overlay_close">Close</string>
+    <string name="overlay_review">Review action</string>
+    <string name="overlay_target_fmt">Target · %1$s</string>
+    <string name="overlay_speech_fmt">You can also say “%1$s” or “%2$s”.</string>
+    <string name="overlay_expiry">If you don’t reply, this action is canceled.</string>
+    <string name="overlay_move">Move answer up or down</string>
+    <string name="overlay_title_fmt">Mojo · %1$s</string>
+    <string name="overlay_unavailable">Session controls unavailable. Check %1$s in Accessibility.</string>
+    <string name="overlay_answer">Answer</string>
+    <string name="overlay_control">Session controls</string>
+    <string name="overlay_mode">Microphone mode</string>
+    <string name="overlay_end">Session ended</string>
+</resources>

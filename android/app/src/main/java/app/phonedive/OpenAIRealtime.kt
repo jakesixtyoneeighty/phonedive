@@ -1,13 +1,8 @@
 package app.phonedive
 
-import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -35,21 +30,40 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.sqrt
 
 /** Common full-duplex Live session contract shared by [GeminiLiveClient] and [OpenAIRealtimeClient]. */
 interface LiveSession {
     val micStreaming: Boolean
+    val awaitingApproval: Boolean
+    val voiceApprovalAllowed: Boolean get() = false
+    val playbackActive: Boolean get() = false
     fun start()
+    fun startAfterWake(input: WakeInput)
     fun setMicActive(active: Boolean, hold: Boolean = false)
     fun releaseHold()
     fun sendText(text: String)
-    fun confirmTapped(yes: Boolean)
     fun pushScreenIfChanged(force: Boolean = false)
     fun stopPlayback()
     /** Android just hid the front app from the screen share. */
     fun onHiddenFromShare() {}
     fun close()
+}
+
+internal fun LiveSession.restState(svc: AgentService): AgentState = when {
+    awaitingApproval -> AgentState.WAITING
+    micStreaming -> AgentState.LISTENING
+    svc.wake.active -> AgentState.WAKE
+    else -> AgentState.IDLE
+}
+
+internal fun liveToolLabel(svc: AgentService, name: String): String? {
+    val label = when (name) {
+        "read_screen" -> R.string.step_read_screen
+        "list_apps" -> R.string.step_search
+        "device_info", "phone_brain" -> R.string.step_device_info
+        else -> return null
+    }
+    return Strings.of(svc, svc.prefs).getString(label)
 }
 
 /** Skydive-grade real-time Android control instructions & tool schemas delegated to [ModelPrompts]. */
@@ -99,17 +113,18 @@ class OpenAIRealtimeClient(
     @Volatile private var sockId = 0
     @Volatile private var sessionReady = false
     @Volatile private var closed = false
-    private val pending = ArrayDeque<String>()
+    private val pending = LivePendingMessages()
     private var connectStartedAt = 0L
     private var failures = 0
 
-    private var recorderJob: Job? = null
     private var watchdogJob: Job? = null
     private var audioTrack: AudioTrack? = null
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private val quietAudio = java.io.ByteArrayOutputStream()
     private var playThread: Thread? = null
     @Volatile private var playbackEndsAt = 0L
+    override val playbackActive get() = playQueue.isNotEmpty() ||
+        (playbackEndsAt > 0L && SystemClock.uptimeMillis() < playbackEndsAt + 350L)
 
     private var trailingFrame: Job? = null
     private var lastFrameAt = 0L
@@ -132,45 +147,80 @@ class OpenAIRealtimeClient(
     @Volatile private var actionMode = false
     private var freshUtterance = false
     @Volatile private var confirmBox: CompletableDeferred<Boolean>? = null
-    @Volatile private var confirmShownAt = 0L
-    @Volatile private var confirmHeardStart = false
+    override val awaitingApproval get() = confirmBox != null
+    private val spokenApproval = LiveSpokenApproval()
+    override val voiceApprovalAllowed get() = micStreaming && !closed
     private val toolLock = Mutex()
 
     override fun start() {
         closed = false
-        if (!autoSleep) setMicActive(true)
+        if (!autoSleep && svc.allowHandsFree) setMicActive(true)
     }
 
-    override fun setMicActive(active: Boolean, hold: Boolean) {
-        if (active && svc.prefs.micMode == "type") return
+    override fun setMicActive(active: Boolean, hold: Boolean) = changeMic(active, hold, null)
+
+    override fun startAfterWake(input: WakeInput) = changeMic(true, false, input)
+
+    @Synchronized
+    private fun changeMic(active: Boolean, hold: Boolean, input: WakeInput?, submitHeld: Boolean = false) {
+        val mode = svc.prefs.micMode
+        if (closed || (active && (!svc.sessionOn || mode == "type")) || (input != null && mode != "wake")) {
+            input?.close()
+            return
+        }
         holdOpen = active && hold
-        if (micStreaming == active) return
-        micStreaming = active
+        if (micStreaming == active) {
+            if (!active) synchronized(pending) { pending.mute() }
+            input?.close()
+            return
+        }
+        // Keep setup from purging authorized held frames until the recorder is stopped.
+        if (!submitHeld) micStreaming = active
         lastActivityAt = SystemClock.uptimeMillis()
         if (active) {
-            svc.wake.stop()
+            if (input == null) svc.wake.stop()
             userSpeaking = false
             actionMode = false
             stopPlayback()
+            val comm = svc.prefs.liveMicSource == "comm"
+            microphone.start(comm, input) {
+                val blocked = svc.voice.playbackActive || ((!comm || mode == "wake" || awaitingApproval) && playbackActive)
+                if (blocked && awaitingApproval) spokenApproval.interrupt()
+                blocked
+            }
             ensureConnected()
-            startMicLoop()
-            onState(AgentState.LISTENING, null)
+            onState(restState(svc), null)
             pushScreenIfChanged(force = true)
         } else {
-            recorderJob?.cancel()
-            recorderJob = null
+            spokenApproval.mute()
+            if (awaitingApproval) svc.voice.quiet()
+            val emitted = microphone.stop()
+            synchronized(pending) {
+                if (!submitHeld) pending.mute()
+                else if (emitted && !pending.audioLost) {
+                    // Finish server VAD with digital silence. No microphone reads after release.
+                    if (!sessionReady) pending.submitHeld(HOLD_END, HOLD_END_BYTES)
+                    else if (ws?.send(HOLD_END) == true) spokenApproval.sentPcm(HOLD_END_BYTES)
+                }
+                micStreaming = false
+            }
             if (!modelBusy && toolsRunning == 0) onState(AgentState.IDLE, null)
         }
     }
 
+    @Synchronized
     override fun releaseHold() {
+        if (!holdOpen || closed) return
+        if (!svc.allowHandsFree) return changeMic(false, false, null, submitHeld = svc.sessionOn)
         holdOpen = false
         lastActivityAt = SystemClock.uptimeMillis()
     }
 
     private val intentRevision = java.util.concurrent.atomic.AtomicLong()
 
+    @Synchronized
     override fun sendText(text: String) {
+        if (closed || !svc.sessionOn) return
         intentRevision.incrementAndGet()
         recorder.begin()
         recorder.heard(text)
@@ -192,8 +242,6 @@ class OpenAIRealtimeClient(
             send(JSONObject().put("type", "response.create").toString())
         }
     }
-
-    override fun confirmTapped(yes: Boolean) { confirmBox?.complete(yes) }
 
     override fun pushScreenIfChanged(force: Boolean) {
         if (!sessionReady || closed) return
@@ -238,7 +286,7 @@ class OpenAIRealtimeClient(
 
     override fun stopPlayback() {
         playQueue.clear()
-        playbackEndsAt = 0L
+        playbackEndsAt = if (playbackActive) SystemClock.uptimeMillis() else 0L
         runCatching {
             audioTrack?.pause()
             audioTrack?.flush()
@@ -246,11 +294,13 @@ class OpenAIRealtimeClient(
         }
     }
 
+    @Synchronized
     override fun close() {
         closed = true
+        playQueue.clear()
         micStreaming = false
         confirmBox?.complete(false)
-        recorderJob?.cancel()
+        microphone.stop()
         watchdogJob?.cancel()
         disconnect()
         playThread?.interrupt()
@@ -262,12 +312,19 @@ class OpenAIRealtimeClient(
 
     // ---- Connection ----
 
-    private fun send(json: String) {
+    private fun send(json: String, pcmBytes: Int = 0) {
         synchronized(pending) {
-            if (sessionReady) ws?.send(json)
-            else {
-                pending.addLast(json)
-                while (pending.size > MAX_PENDING) pending.removeFirst()
+            val microphone = pcmBytes > 0
+            if (closed || (microphone && (!micStreaming || pending.audioLost))) return
+            if (sessionReady) {
+                if (ws?.send(json) == true && microphone) spokenApproval.sentPcm(pcmBytes)
+            } else if (!pending.enqueue(json, microphone, pcmBytes)) {
+                main.post {
+                    if (!closed && svc.agent.liveClient === this && pending.audioLost) {
+                        setMicActive(false)
+                        onError(Strings.of(svc, svc.prefs).getString(R.string.fault_pd64_steps))
+                    }
+                }
             }
         }
     }
@@ -277,8 +334,9 @@ class OpenAIRealtimeClient(
         if (watchdogJob?.isActive != true) startWatchdog()
     }
 
+    @Synchronized
     private fun connect() {
-        if (closed) return
+        if (closed || ws != null) return
         val id = ++sockId
         sessionReady = false
         connectStartedAt = SystemClock.uptimeMillis()
@@ -292,17 +350,28 @@ class OpenAIRealtimeClient(
         ws = Http.cloud.newWebSocket(req, Listener(id))
     }
 
-    private fun disconnect() {
+    @Synchronized
+    private fun disconnect(retrying: Boolean = false, idleOnly: Boolean = false) {
+        // A new activation can arrive between the watchdog's check and the actual disconnect.
+        if (idleOnly && (closed || micStreaming || userSpeaking || modelBusy || toolsRunning != 0 ||
+            awaitingApproval || SystemClock.uptimeMillis() - maxOf(lastActivityAt, playbackEndsAt) <= DISCONNECT_IDLE_MS)
+        ) return
+        // Failed setup has sent no input yet. Keep the complete bounded turn for the retry.
+        val keepPending = retrying && !sessionReady
         trailingFrame?.cancel()
         trailingFrame = null
         lastFrameFingerprint = 0
         sockId++
         sessionReady = false
         userSpeaking = false
-        modelBusy = false
+        if (!keepPending) modelBusy = false
         lastObservedTree = null
-        synchronized(pending) { pending.clear() }
-        runCatching { ws?.close(1000, "idle") }
+        synchronized(pending) {
+            spokenApproval.disconnect()
+            if (!keepPending) pending.clear()
+        }
+        confirmBox?.complete(false)
+        runCatching { if (closed) ws?.cancel() else ws?.close(1000, "idle") }
         ws = null
     }
 
@@ -317,21 +386,24 @@ class OpenAIRealtimeClient(
                     L.w(TAG, "oai-rt: no answer for ${idleFor}ms, returning to ready")
                     modelBusy = false
                     main.post {
-                        if (!closed) onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                        if (!closed) onState(restState(svc), null)
                     }
                 }
                 val quiet = !userSpeaking && !modelBusy && toolsRunning == 0 && confirmBox == null
                 if (micStreaming && autoSleep && !holdOpen && quiet && idleFor > sleepAfterMs) {
                     L.i(TAG, "oai-rt: mic auto-slept after ${idleFor}ms")
                     main.post {
-                        if (closed || !micStreaming) return@post
+                        if (closed || svc.agent.liveClient !== this@OpenAIRealtimeClient || !micStreaming ||
+                            holdOpen || userSpeaking || modelBusy || toolsRunning != 0 || awaitingApproval ||
+                            SystemClock.uptimeMillis() - maxOf(lastActivityAt, playbackEndsAt) <= sleepAfterMs
+                        ) return@post
                         setMicActive(false)
                         onMicSleep()
                     }
                 }
                 if (!micStreaming && ws != null && quiet && idleFor > DISCONNECT_IDLE_MS) {
                     L.i(TAG, "oai-rt: disconnecting after ${idleFor}ms idle")
-                    disconnect()
+                    disconnect(idleOnly = true)
                 }
             }
         }
@@ -366,7 +438,7 @@ class OpenAIRealtimeClient(
                 .put("parameters", JSONObject()
                     .put("type", "object")
                     .put("properties", JSONObject()
-                        .put("commands", JSONObject().put("type", "string").put("description", "Newline-separated PhoneDive commands.")))
+                        .put("commands", JSONObject().put("type", "string").put("description", "Newline-separated Android commands.")))
                     .put("required", JSONArray().put("commands"))))
             .put(JSONObject()
                 .put("type", "function")
@@ -390,7 +462,7 @@ class OpenAIRealtimeClient(
                     .put("type", "server_vad")
                     .put("threshold", 0.55)
                     .put("prefix_padding_ms", 300)
-                    .put("silence_duration_ms", 550)
+                    .put("silence_duration_ms", VAD_SILENCE_MS)
                     .put("create_response", true)
                     .put("interrupt_response", true)))
             .put("output", JSONObject()
@@ -434,25 +506,28 @@ class OpenAIRealtimeClient(
                         L.i(TAG, "oai-rt: GA session ready in ${now - connectStartedAt} ms ($model)")
                         initAudioOut()
                         synchronized(pending) {
+                            if (closed || id != sockId) return
                             sessionReady = true
-                            for (m in pending) webSocket.send(m)
-                            pending.clear()
+                            pending.flushWithSizes(micStreaming) { json, bytes ->
+                                if (!closed && id == sockId && webSocket.send(json) && bytes > 0) spokenApproval.sentPcm(bytes)
+                            }
                         }
                         pushScreenIfChanged(force = true)
                     }
                 }
                 "input_audio_buffer.speech_started" -> {
-                    if (confirmBox == null) intentRevision.incrementAndGet()
+                    val box = confirmBox
+                    if (box == null) intentRevision.incrementAndGet()
                     lastActivityAt = now
                     userSpeaking = true
                     userSpeakingSince = now
+                    if (box != null && id == sockId && spokenApproval.openAiStart(
+                        box, now, canHearAnswer(box), ev.opt("item_id") as? String,
+                        (ev.opt("audio_start_ms") as? Number)?.toLong() ?: -1L,
+                    )) userTurn.setLength(0)
                     stopPlayback()
-                    freshUtterance = confirmBox == null
-                    recorder.begin(isConfirmAnswer = confirmBox != null)
-                    if (confirmBox != null && now - confirmShownAt > 500) {
-                        confirmHeardStart = true
-                        userTurn.setLength(0)
-                    }
+                    freshUtterance = box == null
+                    recorder.begin(isConfirmAnswer = box != null)
                 }
                 "input_audio_buffer.speech_stopped" -> {
                     lastActivityAt = now
@@ -472,17 +547,22 @@ class OpenAIRealtimeClient(
                     lastActivityAt = now
                     if (freshUtterance) { freshUtterance = false; actionMode = false }
                     val transcript = ev.optStringOrNull("transcript").orEmpty().trim()
+                    synchronized(this@OpenAIRealtimeClient) {
+                        val box = confirmBox
+                        if (box != null && id == sockId) {
+                            spokenApproval.openAiCompleted(box, canHearAnswer(box), ev.opt("item_id") as? String, transcript)
+                                ?.let { box.complete(it) }
+                        }
+                    }
                     if (transcript.isNotEmpty()) {
                         onUserTranscript(transcript)
                         recorder.heard(transcript)
                         recordTurn()
-                        L.i(TAG, "oai-rt: user said: \"${transcript.take(300)}\"")
-                        val box = confirmBox
-                        if (box != null && confirmHeardStart) spokenAnswer(transcript)?.let { box.complete(it) }
                     }
                     userTurn.setLength(0)
                 }
                 "response.created" -> {
+                    if (!awaitingApproval && toolsRunning == 0) onState(AgentState.THINKING, null)
                     modelBusy = true
                     lastActivityAt = now
                     agentTurn.setLength(0)
@@ -541,7 +621,7 @@ class OpenAIRealtimeClient(
                     recordTurn()
                     agentTurn.setLength(0)
                     if (toolsRunning == 0 && confirmBox == null) {
-                        onState(if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                        onState(restState(svc), null)
                     }
                 }
                 "error" -> {
@@ -566,19 +646,21 @@ class OpenAIRealtimeClient(
 
         private fun dropped(detail: String) {
             if (id != sockId || closed) return
-            val active = micStreaming || modelBusy || toolsRunning > 0
-            disconnect()
+            val active = micStreaming || pending.hasSubmittedAudio || modelBusy || toolsRunning > 0
+            val retry = active && failures < MAX_RETRIES && !detail.contains("401") && !detail.contains("403") &&
+                !detail.contains("quota", true) && !detail.contains("invalid_api_key", true)
+            disconnect(retrying = retry)
             if (detail.isEmpty() && !active) return
             L.w(TAG, "oai-rt: connection dropped: ${detail.ifEmpty { "closed" }} (active=$active)")
             if (!active) return
-            failures++
-            if (failures <= MAX_RETRIES && !detail.contains("401") && !detail.contains("403") &&
-                !detail.contains("quota", true) && !detail.contains("invalid_api_key", true)) {
+            if (retry) {
+                failures++
                 scope.launch { delay(600L * failures); if (!closed && ws == null) connect() }
             } else {
                 failures = 0
+                val failedSocket = sockId
                 main.post {
-                    if (closed) return@post
+                    if (closed || svc.agent.liveClient !== this@OpenAIRealtimeClient || failedSocket != sockId) return@post
                     if (micStreaming) { setMicActive(false); onMicSleep() }
                     onError("OpenAI Realtime: ${detail.ifEmpty { "connection closed" }}")
                 }
@@ -604,7 +686,7 @@ class OpenAIRealtimeClient(
                 if (revision != intentRevision.get() || sock != sockId || closed) return@launch
                 val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
                 L.i(TAG, "oai-rt: tool call: $name(${argsJson.take(200)})")
-                onState(AgentState.ACTING, name)
+                onState(AgentState.ACTING, liveToolLabel(svc, name))
                 val resultText = when (name) {
                     "read_screen" -> {
                         val obs = svc.screen.tree()
@@ -640,8 +722,8 @@ class OpenAIRealtimeClient(
                 toolLock.unlock()
                 tools.decrementAndGet()
                 lastActivityAt = SystemClock.uptimeMillis()
-                if (toolsRunning == 0) {
-                    onState(if (modelBusy) AgentState.THINKING else if (micStreaming) AgentState.LISTENING else AgentState.IDLE, null)
+                if (!closed && toolsRunning == 0) {
+                    onState(if (modelBusy) AgentState.THINKING else restState(svc), null)
                 }
             }
         }
@@ -719,11 +801,17 @@ class OpenAIRealtimeClient(
                 else -> {
                     val yolo = svc.prefs.yoloMode
                     val risk = if (yolo) null else Safety.risk(cmd, currentObs, svc)
-                    if (risk != null && !confirmRisk(risk)) {
+                    if (risk != null && !confirmRisk(risk, ActionLabel.target(cmd, currentObs))) {
                         log += "${cmd.raw} -> THE USER DECLINED. Do not try this action again."
                         break
                     }
                     if (interrupted()) break
+                    if (risk != null && !svc.stillMatchesApproval(cmd, currentObs, risk)) {
+                        svc.overlay.agentText(Strings.of(svc, svc.prefs).getString(R.string.mojo_target_changed), 3500)
+                        log += "stopped: the approved target changed. Ask again before acting."
+                        break
+                    }
+                    onState(AgentState.ACTING, ActionLabel.step(svc, cmd, currentObs))
                     val out = svc.executor.run(cmd, currentObs, allowSensitive = yolo || risk != null)
                     if (out.ok && !interrupted()) recorder.did(cmd.raw)
                     log += "${cmd.raw} -> ${out.note}"
@@ -773,23 +861,37 @@ class OpenAIRealtimeClient(
             "Current app: ${after.app}\n${after.describe()}"
     }
 
-    private fun spokenAnswer(text: String): Boolean? = Words.strictSpokenConfirm(text)
+    private fun canHearAnswer(box: CompletableDeferred<Boolean>) =
+        !closed && micStreaming && !svc.voice.playbackActive && !playbackActive &&
+            confirmBox === box && !box.isCompleted && svc.sessionOn && svc.agent.liveClient === this
 
-    private suspend fun confirmRisk(risk: String): Boolean {
+    private suspend fun confirmRisk(risk: String, target: String): Boolean {
         val arabic = svc.prefs.languageMode == "ar" || (svc.prefs.languageMode == "auto" && svc.agent.userArabic)
         val question = if (risk.startsWith("!")) Prompt.confirmQuestion(svc, arabic, risk.drop(1)) else Prompt.riskyTap(svc, arabic, risk)
         val box = CompletableDeferred<Boolean>()
-        confirmHeardStart = false
-        confirmShownAt = SystemClock.uptimeMillis()
         confirmBox = box
-        if (!micStreaming && svc.prefs.micMode != "type") setMicActive(true)
+        // A typed request never turns on the microphone. Muting invalidates this prompt's speech.
+        spokenApproval.prepare(box, micStreaming)
         onState(AgentState.WAITING, null)
-        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic), autoProceedSec = 0)
-        svc.voice.sayCue(question)
-        val ok = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
-        confirmBox = null
-        svc.overlay.hideConfirm()
-        lastActivityAt = SystemClock.uptimeMillis()
+        svc.overlay.showConfirm(question, Prompt.yes(svc, arabic), Prompt.no(svc, arabic),
+            target = target, owner = box, decide = { yes ->
+                if (confirmBox === box && !closed && svc.sessionOn && svc.agent.liveClient === this) box.complete(yes)
+            })
+        val ok = try {
+            // showConfirm posts to the same main queue. Do not arm speech before the card exists.
+            main.post {
+                if (confirmBox !== box || box.isCompleted || closed || !micStreaming) return@post
+                if (spokenApproval.presented(box, SystemClock.uptimeMillis()) &&
+                    svc.prefs.speakReplies && canHearAnswer(box)) svc.voice.sayCue(question)
+            }
+            withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { box.await() } ?: false
+        } finally {
+            spokenApproval.dismiss(box)
+            if (confirmBox === box) confirmBox = null
+            svc.overlay.hideConfirm(box)
+            if (!micStreaming && !closed && svc.agent.liveClient === this) svc.armWakeIfEnabled()
+            lastActivityAt = SystemClock.uptimeMillis()
+        }
         return ok
     }
 
@@ -797,7 +899,7 @@ class OpenAIRealtimeClient(
 
     @Synchronized
     private fun initAudioOut() {
-        if (audioTrack != null) return
+        if (closed || audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val comm = svc.prefs.liveMicSource == "comm"
@@ -831,69 +933,33 @@ class OpenAIRealtimeClient(
         playQueue.offer(bytes)
     }
 
-    // ---- Audio in (24 kHz PCM16 — OpenAI Realtime native rate) ----
-
-    @SuppressLint("MissingPermission")
-    private fun startMicLoop() {
-        recorderJob?.cancel()
-        recorderJob = scope.launch {
-            val rate = 24000
-            val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val chunkBytes = 4800 // 100 ms of 24 kHz 16-bit mono PCM
-            var rec: AudioRecord? = null
-            val comm = svc.prefs.liveMicSource == "comm"
-            val source = if (comm) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
-            for (attempt in 0 until 6) {
-                val candidate = runCatching {
-                    AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 4))
-                }.getOrNull()
-                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
-                runCatching { candidate?.release() }
-                delay(150)
+    private val microphone = LiveMicrophone(
+        scope = scope,
+        rate = 24_000,
+        onRms = onRms,
+        onPcm = { pcm ->
+            val b64 = Base64.encodeToString(pcm, Base64.NO_WRAP)
+            send("{\"type\":\"input_audio_buffer.append\",\"audio\":\"$b64\"}", pcmBytes = pcm.size)
+        },
+        onFailure = {
+            if (!closed && svc.agent.liveClient === this) {
+                setMicActive(false)
+                onError(Strings.of(svc, svc.prefs).getString(R.string.voice_mic_unavailable))
             }
-            if (rec == null) {
-                main.post { setMicActive(false); onError("Could not open microphone for OpenAI Realtime") }
-                return@launch
-            }
-            val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-            val ns = if (comm && NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-            L.i(TAG, "oai-rt: mic open 24kHz (source=${if (comm) "comm" else "mic"})")
-            val buf = ByteArray(chunkBytes)
-            try {
-                rec.startRecording()
-                while (isActive && !closed && micStreaming) {
-                    val n = rec.read(buf, 0, buf.size)
-                    if (n <= 0) continue
-                    var sumSq = 0.0
-                    var i = 0
-                    while (i + 1 < n) {
-                        val s = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble()
-                        sumSq += s * s
-                        i += 2
-                    }
-                    val rms = sqrt(sumSq / (n / 2).coerceAtLeast(1))
-                    onRms((rms / 900.0).toFloat().coerceIn(0f, 10f))
-                    val now = SystemClock.uptimeMillis()
-                    if (!comm && now < playbackEndsAt + 350) continue
-                    val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
-                    send("{\"type\":\"input_audio_buffer.append\",\"audio\":\"$b64\"}")
-                }
-            } finally {
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-            }
-        }
-    }
+        },
+    )
 
     companion object {
         private const val TAG = "PhoneDiveOaiRT"
         private const val DISCONNECT_IDLE_MS = 60_000L
         private const val CONFIRM_TIMEOUT_MS = 30_000L
         private const val MAX_RETRIES = 2
-        private const val MAX_PENDING = 80
+        private const val VAD_SILENCE_MS = 550
+        private const val HOLD_END_BYTES = (VAD_SILENCE_MS + 100) * 48 // 24 kHz mono PCM16
+        private val HOLD_END by lazy {
+            val silence = Base64.encodeToString(ByteArray(HOLD_END_BYTES), Base64.NO_WRAP)
+            "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$silence\"}"
+        }
         private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
     }
 }

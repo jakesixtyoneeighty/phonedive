@@ -146,8 +146,25 @@ class Prefs(context: Context) {
     /** When true, skip all Yes/No confirmation dialogs and execute user commands directly. */
     var yoloMode: Boolean get() = bool("yolo_mode", false); set(v) = put("yolo_mode", v)
 
-    /** Wall-clock time until which a session auto-resumes after vivo pauses Accessibility in Settings. */
-    var resumeUntil: Long get() = long("resume_until", 0L); set(v) = put("resume_until", v)
+    /** Bind vivo's short Settings recovery window to the same provider and activation mode. */
+    fun rememberResume(until: Long) {
+        sp.edit().putLong("resume_until", until)
+            .putString("resume_provider", provider).putString("resume_mode", micMode).apply()
+    }
+
+    fun clearResume() {
+        sp.edit().remove("resume_until").remove("resume_provider").remove("resume_mode").apply()
+    }
+
+    fun takeResume(): Boolean {
+        val until = long("resume_until", 0L)
+        if (until == 0L) return false
+        val valid = until > System.currentTimeMillis() && provider == str("resume_provider", "") &&
+            micMode == str("resume_mode", "")
+        clearResume()
+        return valid
+    }
+
     var verifiedTapMs: Long get() = sp.getLong("verified_tap_ms", -1L); set(v) = put("verified_tap_ms", v)
     /** The step of the restricted-settings guide: 0 tap the grey switch, 1 allow in App info, 2 turn on the switch. */
     var restrictedStage: Int get() = sp.getInt("restricted_stage", 0); set(v) { sp.edit().putInt("restricted_stage", v).apply() }

@@ -1,0 +1,6 @@
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/mojo_sheet" />
+    <corners android:radius="14dp" />
+    <stroke android:color="@color/mojo_line" android:width="1dp" />
+    <padding android:top="6dp" android:bottom="6dp" android:start="4dp" android:end="4dp" />
+</shape>

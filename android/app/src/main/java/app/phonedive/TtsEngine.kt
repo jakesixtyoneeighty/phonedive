@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -38,8 +40,10 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
     private var playJob: Job? = null
     private var activeTrack: AudioTrack? = null
 
-    @Volatile var speaking = false
-        private set
+    private val playback = WakePlayback()
+    private val currentId get() = playback.currentId
+    val speaking get() = currentId != null
+    val playbackActive get() = playback.blocks(SystemClock.elapsedRealtime())
     private var onDone: (() -> Unit)? = null
 
     init { initSystemTts() }
@@ -57,9 +61,9 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         sysTts = if (pkg.isNotEmpty()) TextToSpeech(context, listener, pkg) else TextToSpeech(context, listener)
         sysTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
-            override fun onDone(id: String?) { finish() }
-            @Deprecated("Deprecated in Java") override fun onError(id: String?) { finish() }
-            override fun onStop(id: String?, interrupted: Boolean) { finish() }
+            override fun onDone(id: String?) { finish(id) }
+            @Deprecated("Deprecated in Java") override fun onError(id: String?) { finish(id) }
+            override fun onStop(id: String?, interrupted: Boolean) { finish(id) }
         })
     }
 
@@ -73,12 +77,15 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
             after?.invoke()
             return
         }
-        main.post {
-            stop()
-            speaking = true
-            onDone = after
-            speakSystem(text)
-        }
+        speakSystem(text, begin(after))
+    }
+
+    private fun begin(after: (() -> Unit)?): String {
+        stop()
+        val id = "u" + System.nanoTime()
+        playback.begin(id)
+        onDone = after
+        return id
     }
 
     fun speak(text: String, force: Boolean = false, after: (() -> Unit)? = null) {
@@ -87,25 +94,23 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
             after?.invoke()
             return
         }
-        stop()
-        speaking = true
-        onDone = after
+        val id = begin(after)
         val useGemini = (mode == "gemini_tts" || (force && prefs.geminiKey != null)) && !prefs.geminiKey.isNullOrBlank()
         if (useGemini) {
             playJob = scope.launch {
-                val ok = speakGemini(text)
-                if (!ok) main.post { speakSystem(text) } else finish()
+                val ok = speakGemini(text, id)
+                if (!ok) main.post { speakSystem(text, id) } else finish(id)
             }
         } else {
-            main.post { speakSystem(text) }
+            main.post { speakSystem(text, id) }
         }
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
+        playback.finish(currentId, SystemClock.elapsedRealtime())
         playJob?.cancel(); playJob = null
-        runCatching { activeTrack?.stop(); activeTrack?.release() }; activeTrack = null
+        runCatching { activeTrack?.stop() }
         runCatching { sysTts?.stop() }
-        speaking = false
         onDone = null
     }
 
@@ -115,19 +120,20 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         scope.cancel()
     }
 
-    private fun finish() {
+    private fun finish(id: String?) {
         main.post {
-            if (!speaking) return@post
-            speaking = false
+            // A late completion/cancellation for an old utterance cannot clear a newer guard.
+            if (!playback.finish(id, SystemClock.elapsedRealtime())) return@post
             val cb = onDone; onDone = null
             cb?.invoke()
         }
     }
 
-    private fun speakSystem(text: String) {
+    private fun speakSystem(text: String, id: String) {
+        if (id != currentId) return
         initSystemTts()
         val eng = sysTts
-        if (eng == null || !sysReady) { finish(); return }
+        if (eng == null || !sysReady) { finish(id); return }
         eng.language = if (prefs.languageMode != VoiceLanguages.AUTO_CODE) {
             Locale.forLanguageTag(VoiceLanguages.bcp47Locale(prefs.languageMode))
         } else if (Words.hasArabic(text)) {
@@ -135,11 +141,11 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
         } else {
             Locale.US
         }
-        eng.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
+        if (eng.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.ERROR) finish(id)
     }
 
     /** Calls `gemini-3.8-flash-tts` over pooled OkHttp and plays raw 24kHz PCM directly on AudioTrack. */
-    private fun speakGemini(text: String): Boolean {
+    private suspend fun speakGemini(text: String, id: String): Boolean {
         val key = prefs.geminiKey ?: return false
         val model = prefs.geminiTtsModel
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
@@ -165,13 +171,14 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
                     .getJSONObject("content").getJSONArray("parts")
                 val inline = parts.getJSONObject(0).getJSONObject("inlineData")
                 val pcm = Base64.decode(inline.getString("data"), Base64.DEFAULT)
-                playPcm24k(pcm)
+                playPcm24k(pcm, id)
                 true
             }
         }.getOrDefault(false)
     }
 
-    private fun playPcm24k(pcm: ByteArray) {
+    private suspend fun playPcm24k(pcm: ByteArray, id: String) {
+        if (id != currentId) return
         // Strip 44-byte WAV header if present.
         val offset = if (pcm.size > 44 && pcm[0] == 'R'.code.toByte() && pcm[1] == 'I'.code.toByte()) 44 else 0
         val len = pcm.size - offset
@@ -191,13 +198,20 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
             .setBufferSizeInBytes(maxOf(minBuf, len))
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
-        activeTrack = track
-        track.write(pcm, offset, len)
-        track.play()
-        // Wait for playback duration (~bytes / 48000 sec).
-        val ms = (len * 1000L) / (rate * 2L) + 120L
-        Thread.sleep(ms.coerceAtMost(30_000L))
-        runCatching { track.stop(); track.release() }
-        if (activeTrack === track) activeTrack = null
+        try {
+            track.write(pcm, offset, len)
+            synchronized(this) {
+                if (id != currentId) return
+                activeTrack = track
+                track.play()
+            }
+            val ms = (len * 1000L) / (rate * 2L) + 120L
+            delay(ms.coerceAtMost(30_000L))
+        } finally {
+            synchronized(this) {
+                if (activeTrack === track) activeTrack = null
+                track.release()
+            }
+        }
     }
 }

@@ -2,6 +2,8 @@ package app.phonedive
 
 import android.content.Context
 import android.net.Uri
+import android.text.TextUtils
+import android.view.View
 import androidx.browser.customtabs.CustomTabsIntent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,7 +22,26 @@ import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.RSAPublicKeySpec
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+/** Both loopback callbacks finish in the browser before the app has exchanged the sign-in code. */
+internal fun signInReturnPage(context: Context): String {
+    val direction = if (context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) "rtl" else "ltr"
+    val language = context.resources.configuration.locales[0].language
+    val title = TextUtils.htmlEncode(context.getString(R.string.app_name))
+    val message = TextUtils.htmlEncode(context.getString(R.string.signin_return))
+    fun color(argb: Int) = String.format(Locale.ROOT, "#%06x", argb and 0xFFFFFF)
+    return """
+        <!doctype html><html lang="$language" dir="$direction"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>$title</title><style>
+        body { margin:4rem 1.5rem; font:1.15rem/1.5 system-ui,sans-serif; text-align:center;
+            background:${color(MojoPalette.CANVAS)}; color:${color(MojoPalette.PAPER)} }
+        h1 { display:inline-block; margin:0; border-bottom:4px solid ${color(MojoPalette.SIGNAL)} }
+        </style></head><body><h1>$title</h1><p>$message</p></body></html>
+    """.trimIndent()
+}
 
 data class ChatGptModelInfo(
     val id: String,
@@ -107,7 +128,7 @@ class ChatGptAuth(private val prefs: Prefs) {
                 append("&client_id=").append(enc(previousClient ?: DYNAMIC_CLIENT))
                 append("&resource=").append(enc(RESOURCE))
                 append("&ext_agent_host_id=").append(enc(hostId))
-                if (previousClient == null) append("&agent_name_hint=PhoneDive")
+                if (previousClient == null) append("&agent_name_hint=").append(enc(context.getString(R.string.app_name)))
             }
 
             withContext(Dispatchers.Main) {
@@ -115,7 +136,7 @@ class ChatGptAuth(private val prefs: Prefs) {
                 tabs.launchUrl(context, Uri.parse(authUrl))
             }
 
-            val (code, issuedClient) = awaitCallback(server, state)
+            val (code, issuedClient) = awaitCallback(server, state, signInReturnPage(context))
                 ?: throw PlannerError("Sign-in cancelled or timed out")
 
             val client = (issuedClient ?: previousClient)
@@ -157,7 +178,7 @@ class ChatGptAuth(private val prefs: Prefs) {
     fun bearerToken(): String {
         val current = prefs.chatGptAccessToken
         val client = prefs.chatGptClientId
-        if (current.isNullOrBlank() || client.isNullOrBlank()) throw PlannerError("Sign in with ChatGPT in PhoneDive first")
+        if (current.isNullOrBlank() || client.isNullOrBlank()) throw PlannerError("Sign in with ChatGPT in Hey Mojo first")
         val now = System.currentTimeMillis() / 1000
         if (now + 45 < prefs.chatGptExpiresAt) return current
 
@@ -285,7 +306,7 @@ class ChatGptAuth(private val prefs: Prefs) {
         return sha256(claims.getString("sub"))
     }
 
-    private fun awaitCallback(server: ServerSocket, expectedState: String): Pair<String, String?>? {
+    private fun awaitCallback(server: ServerSocket, expectedState: String, html: String): Pair<String, String?>? {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(150)
         while (!server.isClosed) {
             val rem = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
@@ -302,8 +323,6 @@ class ChatGptAuth(private val prefs: Prefs) {
                     params[URLDecoder.decode(pair.substringBefore('='), "UTF-8")] =
                         URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
                 }
-                val html = "<html><body style='background:#0b0f17;color:#fff;font-family:sans-serif;text-align:center;padding:60px'>" +
-                    "<h2>PhoneDive connected!</h2><p>You can return to PhoneDive now.</p></body></html>"
                 val bytes = html.toByteArray()
                 val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n" +
                     "Connection: close\r\nContent-Length: ${bytes.size}\r\n\r\n"

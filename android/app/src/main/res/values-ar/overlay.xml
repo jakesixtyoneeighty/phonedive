@@ -1,0 +1,22 @@
+<resources>
+    <string name="overlay_mic_off">الميكروفون مغلق</string>
+    <string name="overlay_armed">كلمة التنبيه مفعّلة</string>
+    <string name="overlay_talk">اضغط للتحدّث</string>
+    <string name="overlay_mute">كتم الميكروفون</string>
+    <string name="overlay_cancel_task">إلغاء المهمة</string>
+    <string name="overlay_save">حفظ التسجيل</string>
+    <string name="overlay_stop">إيقاف الجلسة</string>
+    <string name="overlay_type_modes">اكتب أمراً أو غيّر وضع الميكروفون</string>
+    <string name="overlay_close">إغلاق</string>
+    <string name="overlay_review">مراجعة الإجراء</string>
+    <string name="overlay_target_fmt">الهدف · %1$s</string>
+    <string name="overlay_speech_fmt">يمكنك أيضاً قول «%1$s» أو «%2$s».</string>
+    <string name="overlay_expiry">سيُلغى هذا الإجراء إذا لم تردّ.</string>
+    <string name="overlay_move">حرّك الإجابة لأعلى أو لأسفل</string>
+    <string name="overlay_title_fmt">Mojo · %1$s</string>
+    <string name="overlay_unavailable">تعذّر عرض عناصر تحكّم الجلسة. تحقّق من خدمة «%1$s» في إعدادات تسهيل الاستخدام.</string>
+    <string name="overlay_answer">الإجابة</string>
+    <string name="overlay_control">عناصر تحكّم الجلسة</string>
+    <string name="overlay_mode">وضع الميكروفون</string>
+    <string name="overlay_end">انتهت الجلسة</string>
+</resources>

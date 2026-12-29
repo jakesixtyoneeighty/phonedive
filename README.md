@@ -1,47 +1,14 @@
-<div align="center">
-  <img src="docs/assets/phonedive-banner.png" alt="PhoneDive: free, open-source Skydive for Android and iOS" width="100%" />
-  <h3>Say it or type it. PhoneDive does it on your phone.</h3>
-  <p>
-    <a href="https://github.com/tamtom/phonedive/releases/latest"><img src="https://img.shields.io/badge/Android-Download%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download the APK for Android" /></a>
-    <a href="https://testflight.apple.com/join/A5Wsd5dq"><img src="https://img.shields.io/badge/iPhone-Join%20TestFlight-007AFF?style=for-the-badge&logo=apple&logoColor=white" alt="Join the TestFlight beta for iPhone" /></a>
-    <a href="https://omartamimi.com/tools/phonedive/?lang=en"><img src="https://img.shields.io/badge/Install%20guide-Step%20by%20step-F59E0B?style=for-the-badge" alt="Read the install guide" /></a>
-  </p>
-  <p>
-    <img src="https://img.shields.io/github/v/release/tamtom/phonedive?style=flat-square&label=Android%20release&color=3DDC84" alt="Latest Android release" />
-    <img src="https://img.shields.io/badge/Android-11%20or%20later-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 11 or later" />
-    <img src="https://img.shields.io/badge/iOS-27%20or%20later-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 27 or later" />
-    <a href="https://github.com/tamtom/phonedive/actions/workflows/build-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/tamtom/phonedive/build-apk.yml?branch=main&label=Android%20build&style=flat-square" alt="Android build status" /></a>
-  </p>
-</div>
+# Hey Mojo for Android
 
-<table>
-  <tr>
-    <td width="300" align="center"><img src="docs/assets/demo-android.gif" alt="PhoneDive opens Settings on an Android phone, finds Dark theme and turns it on" width="280" /></td>
-    <td>
-      <h3>&ldquo;Open Settings and turn on Dark theme&rdquo;</h3>
-      <p>PhoneDive looks at the screen, taps, types and checks the result. You watch the paper plane do it and can stop it at any time.</p>
-      <ul>
-        <li><b>Works in your apps.</b> It uses the same buttons you do.</li>
-        <li><b>Voice or text.</b> Talk hands-free, or choose Type Only and skip the microphone.</li>
-        <li><b>Your choice of AI.</b> Skydive, Gemini, ChatGPT, OpenAI Realtime, DeepSeek, OpenRouter or Claude.</li>
-        <li><b>You can start free</b> with a <a href="https://omartamimi.com/tools/phonedive/?lang=en#free">Gemini API key</a>.</li>
-      </ul>
-      <p><sub>Real recording at normal speed: Android 14 emulator, DeepSeek Flash, typed request.</sub></p>
-    </td>
-  </tr>
-</table>
+Mojo by sixtyoneeighty. This Android fork of [PhoneDive by tamtom](https://github.com/tamtom/phonedive) lets you ask for help by voice or text and watch the assistant work on your phone. The [iPhone app](ios/README.md) retains its original name and workflow.
 
-<img src="docs/assets/screenshots.webp" alt="Four PhoneDive screens: the iPhone home screen, the list of 8 AI options, a tap on the Dark theme switch, and the question before it deletes an alarm" width="100%" />
+- **Start a request.** Tap the microphone, type in the editable composer, or choose an example and edit it before sending. Tap the provider name to switch providers or models.
+- **Wake by voice.** Choose **Hey Mojo** in the microphone menu and tap to arm it for this session. When **Say “Hey Mojo”** appears, say the phrase and wait for **Listening** before the command. This pause protects the beginning of the first word. Detection stays on the phone. The command that follows may use network speech recognition or your selected provider. See the [model, evaluation and Pixel checks](android/wakeword/README.md).
+- **Stay in control.** The ring reacts to input level while listening. A moving segment and a text label show work in progress. Review the action and target, then confirm or cancel. With approvals enabled, silence cancels a prompt. Gemini Live and Skydive require a button press to approve. Detection depends on what the provider and the phone can see. Stop before opening private data.
+- **Stop anywhere.** Use Stop on home, the floating control over another app or the session notification. Use Type Only to skip microphone setup. With Volume Down push-to-talk enabled, hold it to speak during an active voice session. Double-tap to stop a task or disarm wake mode.
+- **Use your language.** Choose English or Arabic for the interface and choose speech languages separately.
 
-## Highlights
-
-- **Live voice and screen.** The Live options hear you and see your screen at the same time. PhoneDive waits for each screen to settle before the next tap.
-- **Instant commands.** *"Stop"*, *"wait"*, *"continue"*, *"be quiet"*, *"close this app"* and more run on the phone, without an AI call.
-- **Talk over a video.** On Android 13 and later, echo cancellation lets PhoneDive hear you while YouTube plays.
-- **18+ voice languages.** Pick one, use Auto-detect, or add your own BCP-47 code. The app itself is in English and Arabic.
-- **Asks before sensitive steps.** When PhoneDive asks for confirmation, silence means no. Detection depends on the AI and on what the screen shows, so watch sensitive tasks and stop before you enter private details.
-
-The app is open source. Your AI provider may charge for access. [Test and measure phone control](docs/phone-control-checks.md)
+Your provider may charge for access. [Test phone controls](docs/phone-control-checks.md) and review the [notices](NOTICE.md) before using the models. The [original demo](docs/assets/demo-android.gif) and [earlier screen examples](docs/assets/screenshots.webp) show upstream PhoneDive.
 
 ---
 
@@ -66,31 +33,30 @@ The app is open source. Your AI provider may charge for access. [Test and measur
 |---|---|---|
 | **Screen Vision** | Accessibility tree + API 34+ screenshots + Set-of-Marks (`#N`) + split-screen awareness | On-device screen capture + Apple Vision OCR + Set-of-Marks (`#N`) |
 | **Touch & Typing** | `AccessibilityService` + `AccessibilityInputConnection` | Embedded loopback `NEPacketTunnelProvider` + Rust `idevice` HID & Unicode paste |
-| **Voice & Echo Defense** | Android 13+ hardware AEC pipe + self-echo filter + Silero VAD + offline *"Hey Jarvis"* | Full-duplex Live AEC/NS + Apple `SFSpeechRecognizer` + Gemini STT |
+| **Voice & Echo Defense** | Optional Android 13+ audio pipe, echo filtering, Silero VAD and offline “Hey Mojo” | Full-duplex Live AEC/NS + Apple `SFSpeechRecognizer` + Gemini STT |
 | **App Launching** | PackageManager & Android Intents + split-screen launch + cross-script matching | Direct `AppService` launch + `InstProxyShim` full installed-app discovery |
-| **Triggers & Overlay** | Floating orb, Volume-Down PTT, Quick Settings Tile, Widget, Default Assistant | Dynamic Island & Lock Screen Live Activity, Control Center widget, Action Button & Siri `AppIntents` |
+| **Triggers & Overlay** | Floating microphone and Stop, Volume Down, Quick Settings tile, widget, default assistant | Dynamic Island & Lock Screen Live Activity, Control Center widget, Action Button & Siri `AppIntents` |
 
 ---
 
 ## Quick Start
 
-### Android (Android 11–16 / API 30–36)
+### Android 11 or later on ARM
 
-#### Option A: Download Prebuilt APK
-1. Open **[Latest Release](https://github.com/tamtom/phonedive/releases/latest)** on your Android phone and install `PhoneDive.apk`.
-2. Enable phone control, test one tap, then connect an assistant. Choose Type Only to skip microphone access.
+Build the debug APK with the checked-in Gradle wrapper, JDK 21 and Android SDK 37. Set `ANDROID_HOME` or supply the SDK path in `android/local.properties`. Keep developer keys out of any debug build you share.
 
-#### Option B: Build from Source
 ```bash
 cd android
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug testDebugUnitTest lintDebug
 ```
 
-#### Where to find PhoneDive in Android Accessibility Settings
-The menu name depends on your phone brand:
+The file is `android/app/build/outputs/apk/debug/app-debug.apk` from the repository root. This fork keeps `app.phonedive` and the original storage keys. Only update an existing installation with a matching signer. A different signer requires a separate test device or emulator to avoid losing data. Upstream PhoneDive downloads and updates are separate from this build.
 
-| Phone Brand | Where PhoneDive is listed in **Settings → Accessibility** |
+Open Hey Mojo, enable **Hey Mojo Controls** in Accessibility, choose a provider and select your microphone preference. A provider can require sign-in, an API key or a local bridge. Review any screen-sharing prompt before continuing. You can change providers, microphone mode, permissions and shortcuts later in Settings.
+
+#### Finding Hey Mojo Controls
+
+| Phone brand | Location in **Settings → Accessibility** |
 |---|---|
 | **Samsung** | **Installed apps** |
 | **Xiaomi, Redmi, POCO** | **Downloaded apps** |
@@ -99,9 +65,9 @@ The menu name depends on your phone brand:
 | **Vivo, iQOO** | **Installed services** |
 
 > **Switch greyed out or "Restricted setting" (Android 13+)?**
-> 1. Open **Settings → Apps → PhoneDive**.
+> 1. Open **Settings → Apps → Hey Mojo**.
 > 2. Tap the **⋮** menu (top right) → **Allow restricted settings** and confirm with your PIN/fingerprint.
-> 3. Return to **Accessibility** and turn **PhoneDive Controls** ON.
+> 3. Return to **Accessibility** and turn **Hey Mojo Controls** on.
 
 ### iPhone (iOS 27+)
 
@@ -128,7 +94,7 @@ See [ios/README.md](ios/README.md) for detailed iOS build options and [docs/term
 
 - **Encrypted Local Secrets:** API keys and OAuth tokens are stored strictly on-device in **Android Keystore (AES-GCM)** and **iOS Keychain**. Local config files (`android/local.properties`, `ios/Config/Local.xcconfig`) are gitignored and never checked in.
 - **Screen sharing.** AI services may receive visible notifications, screen content, requests and shared audio. Review the selected assistant, bridge and optional backups before starting. End the session before opening private content.
-- **No Unwanted Cloud Audio:** Smart PTT keeps the microphone off at rest; *"Hey Jarvis"* wake word detection and Silero VAD run locally on-device.
+- **Wake audio.** The on-device detector keeps its rolling history local. After a hit, the app can include up to 160 ms of audio after an independently verified wake boundary so the recognizer gets the first command word. This can include part of the last syllable of “Mojo.” A live session may share screen content even when its microphone is off. Hands-Free is a separate, continuous listening choice.
 - **Local-Only Bridge:** `bridge/claude-bridge.mjs` binds exclusively to `127.0.0.1`, disables Claude CLI tools/MCP, and strips API billing environment variables.
 
 ---

@@ -64,6 +64,12 @@ class Observation(
     var image: String? = null
     var somAnnotated: Boolean = false
 
+    /** The tree cache can be shared. Screenshots and annotations belong to exactly one request. */
+    internal fun forTurn() = Observation(
+        pkg, app, elements, width, height, keyboard, windowSerial, windowId, sensitiveSystemDialog,
+        takenAt, splitPanes, screenRevision, contentSerial,
+    )
+
     val labelled get() = elements.count { it.label.isNotEmpty() }
 
     /** Fingerprint changes when package, labels, flags, or editor text or bounds change (catches keypad progress!). */
@@ -158,6 +164,14 @@ class Observation(
     }
 }
 
+/** A canvas can change pixels without changing the text, geometry or tree fingerprint. */
+internal data class CaptureKey(
+    val revision: Int, val windowSerial: Int, val contentSerial: Int,
+    val annotated: Boolean, val maxDim: Int, val quality: Int,
+) {
+    fun current(window: Int, content: Int) = window == windowSerial && content == contentSerial
+}
+
 class Screen(private val svc: AgentService) {
     private val sensitivePackages = setOf(
         "com.android.permissioncontroller",
@@ -167,14 +181,11 @@ class Screen(private val svc: AgentService) {
     )
     private val revisionCounter = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var cachedTree: Observation? = null
-    @Volatile private var cachedImageRevision = -1
-    @Volatile private var cachedImageSom = false
-    @Volatile private var cachedImageBase64: String? = null
+    @Volatile private var cachedImage: Pair<CaptureKey, String>? = null
 
     fun invalidateCache() {
         cachedTree = null
-        cachedImageRevision = -1
-        cachedImageBase64 = null
+        cachedImage = null
     }
 
     /** Refreshes the cached accessibility tree proactively on background window/content events (Action #21). */
@@ -195,6 +206,8 @@ class Screen(private val svc: AgentService) {
     /** Reads the semantic element table fast (~20-60 ms), reusing a hot cache when unchanged (Actions #21/#22). */
     fun tree(forceFresh: Boolean = false): Observation {
         val now = SystemClock.uptimeMillis()
+        val windowAtStart = svc.windowSerial
+        val contentAtStart = svc.contentSerial
         if (!forceFresh) {
             val cached = cachedTree
             if (cached != null &&
@@ -313,12 +326,13 @@ class Screen(private val svc: AgentService) {
             width = w,
             height = h,
             keyboard = keyboard,
-            windowSerial = svc.windowSerial,
+            windowSerial = windowAtStart,
             windowId = winId,
             sensitiveSystemDialog = sensitive,
             splitPanes = splitPanes,
             screenRevision = 0,
-            contentSerial = svc.contentSerial,
+            contentSerial = contentAtStart,
+            takenAt = now,
         )
         val prev = cachedTree
         val sameVisualTree = prev != null &&
@@ -328,7 +342,8 @@ class Screen(private val svc: AgentService) {
             prev.fingerprint == candidate.fingerprint
         val rev = if (sameVisualTree && prev.screenRevision > 0) prev.screenRevision else revisionCounter.incrementAndGet()
         candidate.screenRevision = rev
-        cachedTree = candidate
+        // Accessibility calls can span a window change. Never mark an old tree as current.
+        if (windowAtStart == svc.windowSerial && contentAtStart == svc.contentSerial) cachedTree = candidate
         return candidate
     }
 
@@ -365,21 +380,16 @@ class Screen(private val svc: AgentService) {
      * When [somFor] is provided, draws compact Set-of-Marks (#N) badges on the image sent to the VLM.
      */
     suspend fun captureClean(maxDim: Int = 960, quality: Int = 78, somFor: Observation? = null): String? {
-        val rev = somFor?.screenRevision ?: -1
-        val wantSom = somFor != null && somFor.elements.isNotEmpty()
-        if (rev > 0 && rev == cachedImageRevision && wantSom == cachedImageSom && cachedImageBase64 != null &&
-            somFor != null && somFor.windowSerial == svc.windowSerial && somFor.contentSerial == svc.contentSerial
-        ) {
-            return cachedImageBase64
+        val key = somFor?.let {
+            CaptureKey(it.screenRevision, it.windowSerial, it.contentSerial, it.elements.isNotEmpty(), maxDim, quality)
         }
+        if (key != null && !key.current(svc.windowSerial, svc.contentSerial)) return null
+        cachedImage?.let { (saved, data) -> if (saved == key) return data }
         val isSplit = somFor?.splitPanes?.size?.let { it >= 2 } == true
         val bmp = captureRawBitmap(allowSplit = isSplit, timeoutMs = 1500, retryOnNull = true) ?: return null
         val encoded = withContext(Dispatchers.Default) { encode(bmp, maxDim, quality, somFor) }
-        if (rev > 0) {
-            cachedImageRevision = rev
-            cachedImageSom = wantSom
-            cachedImageBase64 = encoded
-        }
+        if (key != null && !key.current(svc.windowSerial, svc.contentSerial)) return null
+        if (key != null && key.revision > 0) cachedImage = key to encoded
         return encoded
     }
 

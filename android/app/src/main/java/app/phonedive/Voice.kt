@@ -15,9 +15,8 @@ import android.speech.SpeechRecognizer
 import java.io.File
 
 /**
- * 3-Mode Speaking Engine designed to eliminate accidental background triggers:
- * - SMART (default): Mic is physically OFF at rest. Tap pill or hold Volume Down to talk for one turn,
- *   plus an optional 8s follow-up window after a task completes, then auto-sleeps.
+ * - SMART: Tap or hold Volume Down for one turn plus an optional follow-up window.
+ * - WAKE: On-device detection hands the next samples to one command recognizer.
  * - LIVE: Continuous listening (with near-field RMS peak tracking so faint side chatter doesn't hijack tasks).
  * - TYPE: Mic stays off; pill opens inline text bar.
  *
@@ -30,7 +29,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     GeminiTranscriber.Callbacks {
     interface Listener {
         fun onSpeechStart()
-        fun onSpeech(text: String, final: Boolean, nearField: Boolean)
+        fun onSpeech(text: String, final: Boolean, nearField: Boolean, verified: Boolean = true)
         fun onLevel(rms: Float)
         fun onListening(on: Boolean, followUp: Boolean)
         fun onSpeechEnd() {}
@@ -44,7 +43,8 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     @Volatile private var wanted = false
     @Volatile private var singleShot = false
     private var inFollowUp = false
-    private var pttHeld = false
+    private var capture = SpeechCapture()
+    private val pttHeld get() = capture.held
     private var peakRms = 0f
     private var pendingRestart: Runnable? = null
     private val stt = GeminiTranscriber(context, prefs, this)
@@ -54,11 +54,22 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     private var testDry = false
     private var echoInput: NativeEchoInput? = null
     private var aecFailed = false
+    private val attempts = RecognitionAttempts()
+    private var chimeOnReady = false
+    private var wakeCommand = false
     private var lastSpokenText = ""
     private var lastSpokenEndedAt = 0L
 
     val listening get() = wanted
     val isFollowUp get() = inFollowUp
+    val playbackActive get() = tts.playbackActive
+    var problem: Int? = null
+        private set
+
+    internal fun clearProblem() {
+        problem = null
+        attempts.reset()
+    }
 
     private inline fun onMain(crossinline block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post { block() }
@@ -76,28 +87,63 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         }
     }
 
+    // A service may never deliver a final callback after stopListening().
+    private val pttTimeout = Runnable { if (capture.released) stop() }
+
+    // A recognizer may accept EXTRA_AUDIO_SOURCE and never call back. Do not leave that pipe open.
+    private val wakeTimeout = Runnable {
+        if (wanted && singleShot && !pttHeld && engine == ENGINE_ANDROID) recognitionUnavailable()
+    }
+
     /** Starts listening. In SMART/WAKE mode [oneShot]=true closes the mic automatically once the utterance completes. */
-    fun start(oneShot: Boolean = prefs.micMode == "smart" || prefs.micMode == "wake", followUpMs: Long = 0L) {
+    fun start(
+        oneShot: Boolean = prefs.micMode == "smart" || prefs.micMode == "wake",
+        followUpMs: Long = 0L,
+        wakeInput: WakeInput? = null,
+    ) {
         onMain {
-            if (prefs.micMode == "type" && !oneShot && followUpMs <= 0L) { stop(); return@onMain }
+            if (wakeInput != null && (prefs.micMode != "wake" || playbackActive)) {
+                wakeInput.close()
+                listener.onListening(false, false)
+                return@onMain
+            }
+            if (!SessionRules.voiceEnabled(prefs.micMode)) { stop(); return@onMain }
+            // A follow-up or an earlier playback callback cannot take over a physical key hold.
+            if (wanted && capture.pushToTalk) {
+                wakeInput?.close()
+                return@onMain
+            }
             main.removeCallbacks(sleepTimer)
+            main.removeCallbacks(wakeTimeout)
             cancelPendingRestart()
+            clearProblem()
+            chimeOnReady = false
+            wakeCommand = wakeInput != null
             wanted = true
             singleShot = oneShot
             inFollowUp = followUpMs > 0L
             peakRms = 0f
             if (followUpMs > 0L) main.postDelayed(sleepTimer, followUpMs)
-            begin()
+            begin(wakeInput)
         }
     }
 
     /** Push-to-talk pressed (Volume Down hold). */
     fun pttDown() {
         onMain {
-            pttHeld = true
+            if (!SessionRules.voiceEnabled(prefs.micMode)) return@onMain
+            // Retire a pending final before starting a new hold, including Android's old listener.
+            main.removeCallbacks(pttTimeout)
+            stt.stop()
+            disposeRecognizer()
+            capture = SpeechCapture(pushToTalk = true)
+            wakeCommand = false
+            chimeOnReady = false
             main.removeCallbacks(sleepTimer)
+            main.removeCallbacks(wakeTimeout)
             cancelPendingRestart()
             tts.stop()
+            clearProblem()
             wanted = true
             singleShot = true
             inFollowUp = false
@@ -109,9 +155,21 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     /** Push-to-talk released — signals end of utterance cleanly so final transcript arrives fast. */
     fun pttUp() {
         onMain {
-            if (!pttHeld) return@onMain
-            pttHeld = false
-            if (engine == ENGINE_GEMINI) stt.endNow() else runCatching { recognizer?.stopListening() }
+            capture.release {
+                val retryPending = pendingRestart != null
+                cancelPendingRestart()
+                main.postDelayed(pttTimeout, PTT_FINAL_MS)
+                when {
+                    retryPending || !wanted -> stop()
+                    engine == ENGINE_GEMINI -> stt.endNow()
+                    engine == ENGINE_ANDROID -> {
+                        closeEchoInput()
+                        val speech = recognizer
+                        if (speech == null || runCatching { speech.stopListening() }.isFailure) stop()
+                    }
+                    else -> stop()
+                }
+            }
         }
     }
 
@@ -121,14 +179,18 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         singleShot = false
         onMain {
             main.removeCallbacks(sleepTimer)
+            main.removeCallbacks(wakeTimeout)
             cancelPendingRestart()
             wanted = false
             singleShot = false
             inFollowUp = false
-            pttHeld = false
+            main.removeCallbacks(pttTimeout)
+            capture = SpeechCapture()
+            wakeCommand = false
+            chimeOnReady = false
+            engine = ENGINE_NONE
             stt.stop()
-            runCatching { recognizer?.cancel() }
-            closeEchoInput()
+            disposeRecognizer()
             listener.onListening(false, false)
         }
     }
@@ -138,11 +200,14 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         singleShot = false
         onMain {
             main.removeCallbacks(sleepTimer)
+            main.removeCallbacks(wakeTimeout)
             cancelPendingRestart()
+            main.removeCallbacks(pttTimeout)
+            capture = SpeechCapture()
             wanted = false
+            engine = ENGINE_NONE
             stt.release()
-            runCatching { recognizer?.destroy() }; recognizer = null
-            closeEchoInput()
+            disposeRecognizer()
             tts.release()
         }
     }
@@ -152,35 +217,57 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         echoInput = null
     }
 
-    private fun ensureEchoInput(): NativeEchoInput? {
-        if (Build.VERSION.SDK_INT < 33 || !prefs.nativeAecEnabled || aecFailed) return null
+    private fun disposeRecognizer() {
+        val old = recognizer
+        recognizer = null
+        runCatching { old?.cancel() }
+        runCatching { old?.destroy() }
+        closeEchoInput()
+    }
+
+    private fun ensureEchoInput(wakeInput: WakeInput?): NativeEchoInput? {
+        if (Build.VERSION.SDK_INT < 33 || aecFailed || (wakeInput == null && !prefs.nativeAecEnabled)) {
+            wakeInput?.close()
+            return null
+        }
+        if (wakeInput != null) closeEchoInput()
         echoInput?.let { return it }
         return runCatching {
-            NativeEchoInput.open(
-                onFailure = { reason ->
-                    L.w(TAG, "Native AEC failed ($reason) -> falling back to standard microphone")
-                    onMain { aecFailed = true; closeEchoInput() }
-                },
-                onRead = {
-                    L.i(TAG, "Native AEC confirmed: recognizer reading processed audio")
+            lateinit var source: NativeEchoInput
+            val failed: (String) -> Unit = { reason ->
+                L.w(TAG, "Speech pipe failed ($reason), falling back to standard microphone")
+                onMain {
+                    if (wanted && engine == ENGINE_ANDROID && echoInput === source) {
+                        aecFailed = true
+                        if (main.hasCallbacks(wakeTimeout)) chimeOnReady = true
+                        closeEchoInput()
+                        retryStartup()
+                    }
                 }
-            )
+            }
+            val level: (Float) -> Unit = { rms ->
+                onMain {
+                    if (wanted && engine == ENGINE_ANDROID && echoInput === source) listener.onLevel(rms)
+                }
+            }
+            source = if (wakeInput == null) NativeEchoInput.open(failed, level)
+            else NativeEchoInput.fromWake(wakeInput, failed, level)
+            source
         }.onFailure {
-            L.i(TAG, "Standard microphone (Native AEC unavailable: ${it.message})")
-            aecFailed = true
+            wakeInput?.close()
+            L.i(TAG, "Standard microphone (speech pipe unavailable: ${it.javaClass.simpleName})")
         }.getOrNull().also { echoInput = it }
     }
 
     fun say(text: String, force: Boolean = false, then: (() -> Unit)? = null) {
         onMain {
             val wasListening = wanted
-            val wasFollowUp = inFollowUp
             lastSpokenText = text
-            if (wasListening) { stt.stop(); runCatching { recognizer?.cancel() } }
+            if (wasListening) { stt.stop(); disposeRecognizer() }
             tts.speak(text, force = force) {
                 lastSpokenEndedAt = SystemClock.uptimeMillis()
                 if (then != null) then.invoke()
-                else if (wanted && (!singleShot || wasFollowUp) && !tts.speaking) begin()
+                else if (wanted && !tts.speaking) begin()
             }
         }
     }
@@ -198,15 +285,19 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     fun quiet() { onMain { tts.stop() } }
 
-    private fun create() {
-        runCatching { recognizer?.destroy() }
-        recognizer = if (onDevice && Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-        else SpeechRecognizer.createSpeechRecognizer(context)
-        recognizer!!.setRecognitionListener(recognition)
+    private fun create(): Boolean {
+        val speech = when {
+            onDevice && Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context) ->
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            SpeechRecognizer.isRecognitionAvailable(context) -> SpeechRecognizer.createSpeechRecognizer(context)
+            else -> return false
+        }
+        recognizer = speech
+        speech.setRecognitionListener(recognitionFor(speech))
+        return true
     }
 
-    private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun intent(wakeInput: WakeInput? = null, attachAudio: Boolean = true) = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         val mode = prefs.languageMode
         val iso = VoiceLanguages.iso639Code(mode)
@@ -237,32 +328,78 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs)
             }
         }
-        ensureEchoInput()?.let { aec ->
+        if (!attachAudio) return@apply
+        ensureEchoInput(wakeInput)?.let { aec ->
             runCatching { aec.attach(this) }.onFailure {
                 L.w(TAG, "Native AEC attach failed (${it.message}) -> standard microphone")
                 aecFailed = true
                 closeEchoInput()
             }
         }
+        if (wakeInput != null && echoInput == null) chimeOnReady = true
     }
 
-    private fun begin() {
-        if (!wanted || tts.speaking) return
+    private fun begin(wakeInput: WakeInput? = null) {
+        if (!wanted || capture.released || tts.speaking) {
+            wakeInput?.close()
+            return
+        }
         if (geminiUsable()) {
             engine = ENGINE_GEMINI
-            runCatching { recognizer?.cancel() }
+            disposeRecognizer()
             val pcm = testPcm
             testPcm = null
             // In a follow-up window the sleep timer closes the microphone, so the transcriber needs no limit.
             val noSpeechMs = if (singleShot && !pttHeld && !inFollowUp) NO_SPEECH_MS else 0L
-            stt.start(continuous = !singleShot, hold = pttHeld, noSpeechMs = noSpeechMs, vocabulary = vocabulary(), testPcm = pcm)
+            stt.start(continuous = !singleShot, hold = pttHeld, noSpeechMs = noSpeechMs,
+                vocabulary = vocabulary(), testPcm = pcm, wakeInput = wakeInput)
         } else {
             engine = ENGINE_ANDROID
             stt.stop()
-            if (recognizer == null) create()
-            runCatching { recognizer!!.startListening(intent()) }.onFailure { restart(350, recreate = true) }
+            if (wakeCommand) {
+                // Gemini failure, language fallback or pipe rejection can require a new recorder.
+                // Ask for a repeat and keep the same bounded one-shot lifetime across retries.
+                if (wakeInput == null) chimeOnReady = true
+                if (!main.hasCallbacks(wakeTimeout)) main.postDelayed(wakeTimeout, NO_SPEECH_MS)
+            }
+            try {
+                if (recognizer == null && !create()) {
+                    wakeInput?.close()
+                    recognitionUnavailable()
+                    return
+                }
+                recognizer!!.startListening(intent(wakeInput))
+            } catch (_: SecurityException) {
+                wakeInput?.close()
+                recognitionDenied()
+                return
+            } catch (_: RuntimeException) {
+                wakeInput?.close()
+                if (wakeInput != null) chimeOnReady = true
+                retryStartup()
+                return
+            }
         }
         listener.onListening(true, inFollowUp)
+    }
+
+    private fun recognitionDenied() {
+        val granted = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        recognitionUnavailable(permissionHint(granted))
+    }
+
+    private fun recognitionUnavailable(reason: Int = R.string.voice_recognizer_unavailable) {
+        // Publish before stop(): onListening(false) otherwise rearms the wake detector immediately.
+        val message = Strings.of(context, prefs).getString(reason)
+        problem = reason
+        stop()
+        listener.onVoiceProblem(message)
+    }
+
+    private fun retryStartup(reason: Int = R.string.voice_recognizer_unavailable) {
+        if (attempts.retry()) restart(350, recreate = true)
+        else recognitionUnavailable(reason)
     }
 
     private fun geminiUsable(): Boolean =
@@ -325,7 +462,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         if (engine == ENGINE_GEMINI && wanted) listener.onListening(true, inFollowUp)
     }
 
-    override fun sttFinal(text: String) {
+    override fun sttFinal(text: String, verified: Boolean) {
         if (engine != ENGINE_GEMINI || !wanted) return
         if (testDry) {
             testDry = false
@@ -333,7 +470,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             stop()
             return
         }
-        deliver(text)
+        deliver(text, verified)
     }
 
     override fun sttNoSpeech() {
@@ -344,6 +481,10 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     override fun sttFailed(reason: String) {
         if (engine != ENGINE_GEMINI) return
+        if (capture.released) {
+            stop()
+            return
+        }
         L.w(TAG, "stt gemini failed ($reason) -> Android recognizer for ${GEMINI_BLOCK_MS / 1000} s")
         geminiBlockedUntil = SystemClock.elapsedRealtime() + GEMINI_BLOCK_MS
         testDry = false
@@ -360,10 +501,12 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     }
 
     /** One final text from one of the two engines. */
-    private fun deliver(t: String) {
+    private fun deliver(t: String, verified: Boolean = true) {
+        attempts.reset()
         if (t.isNotEmpty() && isSelfEcho(t)) {
             L.i(TAG, "ignored self-speech echo: $t")
-            if (wanted && !singleShot && engine == ENGINE_ANDROID) restart()
+            if (singleShot) stop()
+            else if (wanted && engine == ENGINE_ANDROID) restart()
             return
         }
         val near = pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS
@@ -371,12 +514,19 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         L.i(TAG, "final (near=$near, oneShot=$singleShot, stt=${if (engine == ENGINE_GEMINI) "gemini" else "android"}): $t")
         val wasOneShot = singleShot
         if (wasOneShot) {
+            main.removeCallbacks(pttTimeout)
+            capture = SpeechCapture()
+            wakeCommand = false
+            chimeOnReady = false
+            main.removeCallbacks(wakeTimeout)
             wanted = false
             singleShot = false
             inFollowUp = false
+            engine = ENGINE_NONE
+            disposeRecognizer()
         }
         // Deliver speech FIRST so Agent starts a task before onListening(false) runs (prevents 200ms WakeWord bounce!).
-        if (t.isNotEmpty()) listener.onSpeech(t, true, near)
+        if (t.isNotEmpty()) listener.onSpeech(t, true, near, verified)
         if (wasOneShot) listener.onListening(false, false)
         // The Gemini engine continues by itself in continuous mode. The Android recognizer needs a restart.
         if (wanted && !singleShot && engine == ENGINE_ANDROID) restart()
@@ -387,7 +537,7 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
         val r = Runnable {
             pendingRestart = null
             if (!wanted || tts.speaking || engine != ENGINE_ANDROID) return@Runnable
-            if (recreate) { runCatching { recognizer?.destroy() }; recognizer = null }
+            if (recreate) disposeRecognizer()
             else runCatching { recognizer?.cancel() }
             begin()
         }
@@ -398,37 +548,55 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
     private fun best(results: Bundle?): String =
         results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
 
-    private val recognition = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+    private fun recognitionFor(owner: SpeechRecognizer) = object : RecognitionListener {
+        // Some Android engines deliver callbacks from a cancelled recognizer after a new session starts.
+        private val current get() = recognizer === owner && wanted && engine == ENGINE_ANDROID && !tts.speaking
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (!current) return
+            if (chimeOnReady) {
+                chimeOnReady = false
+                (context as? AgentService)?.wake?.chime()
+                listener.onVoiceProblem(Strings.of(context, prefs).getString(R.string.wake_repeat))
+            }
+        }
         override fun onBeginningOfSpeech() {
-            if (engine != ENGINE_ANDROID) return
+            if (!current) return
             main.removeCallbacks(sleepTimer)
+            if (main.hasCallbacks(wakeTimeout)) {
+                main.removeCallbacks(wakeTimeout)
+                main.postDelayed(wakeTimeout, 60_000L)
+            }
             inFollowUp = false
             listener.onSpeechStart()
         }
         override fun onRmsChanged(rmsdB: Float) {
-            if (engine != ENGINE_ANDROID) return
+            if (!current) return
             if (rmsdB > peakRms) peakRms = rmsdB
-            listener.onLevel(rmsdB)
+            if (echoInput == null) listener.onLevel(rmsdB)
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() { if (engine == ENGINE_ANDROID) listener.onSpeechEnd() }
+        override fun onEndOfSpeech() { if (current) listener.onSpeechEnd() }
         override fun onPartialResults(partial: Bundle?) {
-            if (engine != ENGINE_ANDROID) return
+            if (!current) return
             val t = best(partial)
             if (t.isNotEmpty()) listener.onSpeech(t, false, pttHeld || singleShot || peakRms >= NEAR_FIELD_RMS)
         }
         override fun onResults(results: Bundle?) {
-            if (engine != ENGINE_ANDROID) return
+            if (!current) return
             deliver(best(results))
         }
         override fun onError(error: Int) {
-            if (engine != ENGINE_ANDROID) return
+            if (!current) return
+            if (capture.released) {
+                stop()
+                return
+            }
             L.d(TAG, "recognizer error $error (onDevice=$onDevice, oneShot=$singleShot)")
-            // If Native AEC pipe was attached but never consumed by this ROM's recognizer, drop AEC immediately.
+            // Android permits recognition services to ignore the pipe. Retry startup with their own mic.
             val aec = echoInput
-            if (aec != null && !aec.consumed && (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
-                L.w(TAG, "Recognizer did not consume Native AEC pipe (err=$error) -> switching to standard microphone")
+            if (aec != null && !aec.streamStarted && (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
+                L.w(TAG, "Speech pipe failed at startup ($error), switching to standard microphone")
+                if (main.hasCallbacks(wakeTimeout)) chimeOnReady = true
                 aecFailed = true
                 closeEchoInput()
                 restart(150, recreate = true)
@@ -436,24 +604,21 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
             }
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    attempts.reset()
                     if (singleShot && !pttHeld) stop()
                     else if (wanted) restart()
                 }
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> if (wanted) restart(250, recreate = true)
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                    stop()
-                    listener.onVoiceProblem(Strings.of(context, prefs).getString(R.string.voice_mic_missing))
-                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> recognitionDenied()
+                SpeechRecognizer.ERROR_AUDIO -> retryStartup(R.string.voice_mic_unavailable)
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
                 SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> {
                     if (onDevice) {
-                        if (Build.VERSION.SDK_INT >= 33) runCatching { recognizer?.triggerModelDownload(intent()) }
+                        if (Build.VERSION.SDK_INT >= 33) runCatching { recognizer?.triggerModelDownload(intent(attachAudio = false)) }
                         onDevice = false
                         if (wanted) restart(100, recreate = true)
-                    } else if (singleShot) stop() else if (wanted) restart(900, recreate = true)
+                    } else retryStartup()
                 }
-                SpeechRecognizer.ERROR_CLIENT -> if (wanted) restart(200)
-                else -> if (singleShot && !pttHeld) stop() else if (wanted) restart(600, recreate = true)
+                else -> retryStartup()
             }
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -461,16 +626,22 @@ class Voice(private val context: Context, private val prefs: Prefs, private val 
 
     companion object {
         const val TAG = "PhoneDive"
+        // Android can deny the recognition service's own grant even when this app has mic access.
+        internal fun permissionHint(appGranted: Boolean) =
+            if (appGranted) R.string.voice_recognizer_unavailable else R.string.voice_mic_missing
+
         private const val NEAR_FIELD_RMS = 4.2f
         private const val ENGINE_NONE = 0
         private const val ENGINE_GEMINI = 1
         private const val ENGINE_ANDROID = 2
         /** One-shot listening stops when no speech starts in this time. */
         private const val NO_SPEECH_MS = 15_000L
+        // Gemini waits up to four seconds for a final. Also bound Android engine shutdown.
+        private const val PTT_FINAL_MS = 5_000L
         /** After a Gemini failure the Android recognizer does the work for this time. */
         private const val GEMINI_BLOCK_MS = 60_000L
         private val BASE_VOCABULARY = listOf(
-            "PhoneDive", "ChatGPT", "Gemini", "DeepSeek", "Claude", "WhatsApp", "YouTube", "Play Store", "Google Play",
+            "Hey Mojo", "Mojo", "ChatGPT", "Gemini", "DeepSeek", "Claude", "WhatsApp", "YouTube", "Play Store", "Google Play",
             "Gmail", "Instagram", "TikTok", "Telegram", "Google Maps", "Chrome", "Spotify", "Netflix", "Snapchat",
             "Facebook", "LinkedIn", "Wi-Fi", "Bluetooth",
         )

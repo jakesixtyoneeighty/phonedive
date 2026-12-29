@@ -60,6 +60,7 @@ android {
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("androidx.activity:activity:1.8.0")
     implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.browser:browser:1.10.0")
     implementation("com.google.android.material:material:1.14.0")

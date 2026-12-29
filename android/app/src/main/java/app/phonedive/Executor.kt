@@ -37,9 +37,9 @@ class Outcome(val ok: Boolean, val note: String)
  */
 class Executor(private val svc: AgentService) {
     private var lastGestureEnd = 0L
-    /** The field that PhoneDive changed last and its earlier text, for undo on Android 11 and 12. */
+    /** The field that Mojo changed last and its earlier text, for undo on Android 11 and 12. */
     private var lastEdit: Pair<AccessibilityNodeInfo, FieldText>? = null
-    /** Where PhoneDive left the caret, for the rich web editors that always report it at the start. */
+    /** Where Mojo left the caret, for the rich web editors that always report it at the start. */
     private var lastCaret: Pair<AccessibilityNodeInfo, FieldText>? = null
 
     fun isPasswordInput(type: Int, vararg fieldCues: CharSequence?): Boolean =
@@ -535,7 +535,7 @@ class Executor(private val svc: AgentService) {
      */
     private fun setClipboard(text: String): Outcome = runCatching {
         val cm = svc.getSystemService(ClipboardManager::class.java) ?: return Outcome(false, "clipboard unavailable")
-        cm.setPrimaryClip(ClipData.newPlainText("PhoneDive", text))
+        cm.setPrimaryClip(ClipData.newPlainText(svc.getString(R.string.app_name), text))
         Outcome(true, "copied \"${text.take(40)}\" to clipboard")
     }.getOrElse { Outcome(false, "clipboard write failed") }
 

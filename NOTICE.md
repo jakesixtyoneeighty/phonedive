@@ -1,6 +1,6 @@
 # Notices
 
-PhoneDive's code was written for this project. Two open-source projects shaped its design:
+Hey Mojo is the Android fork of [PhoneDive by tamtom](https://github.com/tamtom/phonedive), with a new Android interface and keyword detector by sixtyoneeighty. The original code, integrations and iOS app retain their attribution. The following projects shaped PhoneDive's design.
 
 - [Freefall](https://github.com/walidboulanouar/freefall) (MIT): the line-command grammar that runs each line as it streams, instant commands that need no model, and the 0–1000 coordinate grid for DeepSeek.
 - [Joyride](https://github.com/fundotinc/joyride) (MIT): an Android accessibility service that drives the phone for a voice agent.
@@ -9,5 +9,6 @@ PhoneDive's code was written for this project. Two open-source projects shaped i
 Bundled models & SDKs:
 
 - [Silero VAD](https://github.com/snakers4/silero-vad) (MIT): `assets/vad/silero_vad.onnx` finds speech in the microphone audio on the phone.
-- [openWakeWord](https://github.com/dscripka/openWakeWord): `assets/wakeword/` holds the "Hey Jarvis" wake word models.
+- [openWakeWord by David Scripka](https://github.com/dscripka/openWakeWord#license) supplies the unmodified [v0.5.1](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1) mel and speech embedding graphs in Android's `assets/wakeword/`. Its code is Apache-2.0. Respect the [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) conditions for bundled pretrained models. The original PhoneDive app used the “Hey Jarvis” classifier. This Android fork removes that classifier and trains separate “Hey Mojo” weights. The [training guide](android/wakeword/README.md) documents source datasets, synthetic speech, usage terms and evaluation.
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) (MIT) executes the on-device audio models.
 - [WebRTC](https://webrtc.org/) (BSD-3-Clause, via `stasel/WebRTC` on iOS and `io.getstream:stream-webrtc-android` on Android): peer connection transport for the optional Skydive provider.

@@ -1,9 +1,5 @@
 package app.phonedive
 
-import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.OrtSession
-import ai.onnxruntime.TensorInfo
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
@@ -17,323 +13,212 @@ import android.os.SystemClock
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
-import kotlin.math.sqrt
+import java.util.Locale
+import java.util.concurrent.Executors
+
+/** Interrupts reads and releases the hardware exactly once, including on cancellation. */
+internal fun AudioRecord.asWakeInput(onRelease: () -> Unit = {}) = WakeInput(this::read) {
+    try { stop() } catch (_: IllegalStateException) { /* Already stopped. */ }
+    finally {
+        try { onRelease() } finally { release() }
+    }
+}
 
 /**
- * 100% On-Device, Offline "Hey Jarvis" Wake-Word Engine powered by official openWakeWord ONNX models
- * + Microsoft ONNX Runtime 1.32.0 (~3.5 MB bundled assets, <1% CPU, zero cloud audio until triggered).
- *
- * Signal pipeline (exact match to dscripka/openWakeWord):
- *   16kHz PCM16 (80ms = 1280 samples, int16 values cast directly to float32)
- *     -> melspectrogram.onnx on [1, 1760] (1280 new + 480 overlap) -> transform (x / 10 + 2) -> 8x32 frames
- *     -> embedding_model.onnx on [1, 76, 32, 1] -> 96-dim speech embedding
- *     -> hey_jarvis_v0.1.onnx on [1, 16, 96] -> probability [0..1]
+ * Opt-in, offline "Hey Mojo" detector. [WakeStream] owns the entire feature window and [WakeArm]
+ * owns the recorder until a current, accepted detection. Only audio after a verified cut can leave.
  */
-class WakeWord(private val context: Context, private val onWake: () -> Unit) {
+class WakeWord(
+    private val context: Context,
+    private val playbackActive: () -> Boolean,
+    private val onArmed: () -> Unit,
+    private val onProblem: (Int) -> Unit,
+    private val onWake: (WakeInput) -> Unit,
+) {
     private val main = Handler(Looper.getMainLooper())
-    private var env: OrtEnvironment? = null
-    private var melSession: OrtSession? = null
-    private var embSession: OrtSession? = null
-    private var kwSession: OrtSession? = null
-    private var melInputName = ""
-    private var embInputName = ""
-    private var kwInputName = ""
-    private var kwFrames = 16
+    private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "Mojo-WakeWord") }
+    private var models: WakeModels? = null // worker only
+    private var released = false
+    @Volatile private var arm: WakeArm? = null
+    @Volatile private var lastTriggerAt: Long? = null
 
-    @Volatile private var running = false
-    @Volatile private var released = false
-    private var worker: Thread? = null
-    private var lastTriggerAt = 0L
+    val active get() = arm?.active == true
 
-    val active get() = running
-
-    @Synchronized
-    private fun ensureModelsLoaded(): Boolean {
-        if (kwSession != null) return true
-        return runCatching {
-            val t0 = SystemClock.uptimeMillis()
-            val e = OrtEnvironment.getEnvironment()
-            env = e
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-            fun load(asset: String): OrtSession {
-                val bytes = context.assets.open("wakeword/$asset").use { it.readBytes() }
-                return e.createSession(bytes, opts)
-            }
-            melSession = load("melspectrogram.onnx")
-            embSession = load("embedding_model.onnx")
-            kwSession = load("hey_jarvis_v0.1.onnx")
-            melInputName = melSession!!.inputNames.first()
-            embInputName = embSession!!.inputNames.first()
-            kwInputName = kwSession!!.inputNames.first()
-            val shape = (kwSession!!.inputInfo[kwInputName]?.info as? TensorInfo)?.shape
-            if (shape != null && shape.size >= 2 && shape[1] > 0) kwFrames = shape[1].toInt()
-            L.i(TAG, "Hey Jarvis ONNX loaded in ${SystemClock.uptimeMillis() - t0} ms (kwFrames=$kwFrames)")
-            true
-        }.getOrElse {
-            L.w(TAG, "WakeWord model load failed: ${it.message}")
-            false
-        }
+    @Synchronized fun start() {
+        if (arm != null || released) return
+        unavailableReason(context)?.let { onProblem(it); return }
+        val current = WakeArm()
+        arm = current
+        worker.execute { listen(current) }
     }
 
-    @Synchronized
-    fun start() {
-        if (running || released) return
-        running = true
-        worker = Thread({ loop() }, "PhoneDive-WakeWord").apply {
-            priority = Thread.NORM_PRIORITY
-            start()
-        }
+    @Synchronized fun stop() {
+        val current = arm ?: return
+        arm = null
+        current.close() // Interrupt a blocking read without waiting on inference or network work.
     }
 
-    @Synchronized
-    fun stop() {
-        if (!running) return
-        running = false
-        val t = worker
-        worker = null
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(450) }
-        }
-    }
-
-    @Synchronized
-    fun release() {
+    @Synchronized fun release() {
+        if (released) return
         released = true
         stop()
-        runCatching { kwSession?.close() }; kwSession = null
-        runCatching { embSession?.close() }; embSession = null
-        runCatching { melSession?.close() }; melSession = null
+        worker.execute { models?.close(); models = null }
+        worker.shutdown()
     }
 
+    /** Only for engines that must reopen their own recorder. A continuous handoff needs no pause. */
     fun chime() {
-        runCatching {
+        try {
             val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 65)
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
-            main.postDelayed({ runCatching { tg.release() } }, 240)
-        }
+            main.postDelayed({ tg.release() }, 240)
+        } catch (_: RuntimeException) { /* The visual listening status remains available. */ }
     }
 
-    /** Tests a 16kHz mono s16le PCM file through the exact streaming pipeline (both int16 and normalized scale). */
-    fun testPcmFile(path: String): String {
-        if (!ensureModelsLoaded()) return "model load failed"
-        val file = File(path)
-        if (!file.exists()) return "file missing: $path"
-        val bytes = file.readBytes()
-        val shorts = ShortArray(bytes.size / 2)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-
-        fun runScale(div: Float): Pair<Float, Int> {
-            val step = 1280; val overlap = 480
-            val rawWin = FloatArray(step + overlap)
-            val melBuf = ArrayDeque<FloatArray>(96).apply { repeat(76) { addLast(FloatArray(32) { 1.0f }) } }
-            val featBuf = ArrayDeque<FloatArray>(kwFrames + 8)
-            var peak = 0f; var peakIdx = -1; var chunk = 0
-            var pos = 0
-            while (pos + step <= shorts.size) {
-                System.arraycopy(rawWin, step, rawWin, 0, overlap)
-                for (i in 0 until step) rawWin[overlap + i] = shorts[pos + i].toFloat() / div
-                pos += step; chunk++
-                val mels = runMel(rawWin) ?: continue
-                for (row in mels) { melBuf.addLast(row); if (melBuf.size > 76) melBuf.removeFirst() }
-                val emb = runEmbedding(melBuf) ?: continue
-                featBuf.addLast(emb); if (featBuf.size > kwFrames) featBuf.removeFirst()
-                if (featBuf.size < kwFrames) continue
-                val sc = runClassifier(featBuf) ?: continue
-                if (sc > peak) { peak = sc; peakIdx = chunk }
-            }
-            return peak to peakIdx
-        }
-        val (pInt16, idx1) = runScale(1f)
-        val (pNorm, idx2) = runScale(32768f)
-        return "samples=${shorts.size} int16_peak=${"%.4f".format(pInt16)}@chunk$idx1 norm_peak=${"%.4f".format(pNorm)}@chunk$idx2"
+    private fun loadModels() = WakeModels.load { name ->
+        context.assets.open("wakeword/$name").use { it.readBytes() }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun loop() {
-        if (!ensureModelsLoaded()) { running = false; return }
-        val rate = 16000
-        val step = 1280 // 80ms
-        val overlap = 480 // 3 * 160
-        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        var rec: AudioRecord? = null
-        // Retry briefly in case SpeechRecognizer is still releasing the mic HAL right after a task/cancel.
-        for (attempt in 0 until 4) {
-            if (!running || released) return
-            val candidate = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    rate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf * 2, step * 8)
-                )
-            }.getOrNull()
-            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
-                rec = candidate
-                break
-            }
-            runCatching { candidate?.release() }
-            runCatching { Thread.sleep(220) }
-        }
-        if (rec == null) {
-            L.w(TAG, "WakeWord AudioRecord init failed after retries")
-            running = false
-            return
-        }
-
-        val pcm = ShortArray(step)
-        val rawWindow = FloatArray(step + overlap)
-        // Pre-seed mel buffer with 1.0f exactly like dscripka/openWakeWord!
-        val melBuf = ArrayDeque<FloatArray>(96).apply { repeat(76) { addLast(FloatArray(32) { 1.0f }) } }
-        val featBuf = ArrayDeque<FloatArray>(kwFrames + 8)
-        var framesSeen = 0
-        var activeHangover = 0 // Keeps classifier running 2.5s AFTER speech stops (critical: wake peak arrives post-word!).
-        var lastLogAt = 0L
-        var logPeakScore = 0f
-        var logPeakRms = 0.0
-        var triggered = false
-
-        rec.startRecording()
-        L.i(TAG, "WakeWord armed ('Hey Jarvis', src=MIC, threshold=$THRESHOLD)")
+    private fun listen(current: WakeArm) {
+        if (current.cancelled) return
+        var failure = R.string.wake_model_invalid
+        var sent = false
         try {
-            while (running && !released) {
-                var read = 0
-                while (read < step && running && !released) {
-                    val n = rec.read(pcm, read, step - read)
-                    if (n <= 0) break
-                    read += n
+            val model = models ?: loadModels().also { models = it }
+            val stream = WakeStream(model, lastTriggerAt)
+            failure = R.string.wake_mic_unavailable
+            val input = openMic(current) ?: error("Microphone unavailable")
+            if (!current.attach(input)) return
+            main.post { if (arm === current && current.active) onArmed() }
+            L.i(TAG, "Hey Mojo armed offline (threshold=${WakeStream.THRESHOLD})")
+            val pcm = ShortArray(WakeStream.STEP)
+            while (!current.cancelled) {
+                failure = R.string.wake_mic_unavailable
+                val blocked = playbackActive()
+                check(input.read(pcm) == pcm.size)
+                if (current.cancelled) return
+                val now = SystemClock.elapsedRealtime()
+                failure = R.string.wake_model_invalid
+                if (!stream.accept(pcm, now, blocked = blocked || playbackActive())) continue
+                // Until the main thread claims it, Stop still owns and can release the recorder.
+                sent = main.post {
+                    if (arm !== current) return@post
+                    val command = current.take() ?: return@post
+                    arm = null
+                    if (playbackActive()) {
+                        command.close()
+                        start()
+                    } else {
+                        lastTriggerAt = now
+                        L.i(TAG, "Hey Mojo detected, handing off command input")
+                        onWake(command.withCommandPrefix(stream.takeCommandPrefix()))
+                    }
                 }
-                if (!running || released || read < step) break
-
-                System.arraycopy(rawWindow, step, rawWindow, 0, overlap)
-                var sumSq = 0.0
-                for (i in 0 until step) {
-                    val v = pcm[i].toFloat()
-                    rawWindow[overlap + i] = v
-                    sumSq += v * v
-                }
-                val rms = sqrt(sumSq / step)
-                if (rms > logPeakRms) logPeakRms = rms
-                if (rms >= 90.0) activeHangover = 32 // 32 * 80ms = ~2.5s hangover after voice activity!
-                else if (activeHangover > 0) activeHangover--
-
-                val mels = runMel(rawWindow) ?: continue
-                for (row in mels) {
-                    melBuf.addLast(row)
-                    if (melBuf.size > 76) melBuf.removeFirst()
-                }
-                val emb = runEmbedding(melBuf) ?: continue
-                featBuf.addLast(emb)
-                if (featBuf.size > kwFrames) featBuf.removeFirst()
-                framesSeen++
-
-                if (featBuf.size < kwFrames || framesSeen < 16 || activeHangover <= 0) continue
-
-                val score = runClassifier(featBuf) ?: continue
-                if (score > logPeakScore) logPeakScore = score
-
-                val now = SystemClock.uptimeMillis()
-                if (now - lastLogAt > 2500 && logPeakRms > 150.0) {
-                    L.d(TAG, "WakeWord peak score=${"%.3f".format(logPeakScore)} rms=${logPeakRms.toInt()}")
-                    lastLogAt = now; logPeakScore = 0f; logPeakRms = 0.0
-                }
-
-                if (score >= THRESHOLD && now - lastTriggerAt > COOLDOWN_MS) {
-                    lastTriggerAt = now
-                    L.i(TAG, "WakeWord TRIGGERED! ('Hey Jarvis' score=${"%.3f".format(score)}, rms=${rms.toInt()})")
-                    triggered = true
-                    running = false
-                    break
-                }
+                return
             }
-        } catch (e: Exception) {
-            L.w(TAG, "WakeWord loop error: ${e.message}")
-        } finally {
-            runCatching { rec.stop(); rec.release() }
-            L.i(TAG, "WakeWord mic released (triggered=$triggered)")
-        }
-        if (triggered && !released) {
-            chime()
-            main.post { onWake() }
-        }
-    }
-
-    private fun runMel(window1760: FloatArray): List<FloatArray>? {
-        val e = env ?: return null
-        val s = melSession ?: return null
-        return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(window1760), longArrayOf(1L, window1760.size.toLong())).use { input ->
-                s.run(mapOf(melInputName to input)).use { res ->
-                    val flat = flattenFloats(res[0].value)
-                    val frames = flat.size / 32
-                    if (frames <= 0) return null
-                    val keep = minOf(8, frames)
-                    val start = frames - keep
-                    List(keep) { f ->
-                        val base = (start + f) * 32
-                        FloatArray(32) { b -> flat[base + b] / 10f + 2f }
+        } catch (e: Throwable) {
+            if (e !is Exception && e !is LinkageError) throw e
+            if (!current.cancelled) {
+                L.w(TAG, "Hey Mojo stopped (${e.javaClass.simpleName})")
+                if (failure == R.string.wake_model_invalid) invalidModel = true
+                main.post {
+                    if (arm === current) {
+                        arm = null
+                        onProblem(failure)
                     }
                 }
             }
-        }.getOrNull()
+        } finally {
+            if (!sent) {
+                current.close()
+                L.i(TAG, "Hey Mojo wake microphone released")
+            }
+        }
     }
 
-    private fun runEmbedding(mel76: ArrayDeque<FloatArray>): FloatArray? {
-        val e = env ?: return null
-        val s = embSession ?: return null
-        val flat = FloatArray(76 * 32)
-        var p = 0
-        for (row in mel76) {
-            System.arraycopy(row, 0, flat, p, 32)
-            p += 32
+    @SuppressLint("MissingPermission")
+    private fun openMic(current: WakeArm): WakeInput? {
+        val rate = WakeStream.RATE
+        val channel = AudioFormat.CHANNEL_IN_MONO
+        val format = AudioFormat.ENCODING_PCM_16BIT
+        val minimum = AudioRecord.getMinBufferSize(rate, channel, format)
+        if (minimum <= 0) return null
+        // A recently stopped recognizer may take a moment to yield the hardware.
+        repeat(4) { attempt ->
+            if (current.cancelled) return null
+            if (attempt > 0) Thread.sleep(150)
+            if (current.cancelled) return null
+            var rec: AudioRecord? = null
+            try {
+                // One second of hardware buffering accommodates dispatch and recognizer startup.
+                val mic = AudioRecord(MediaRecorder.AudioSource.MIC, rate, channel, format, maxOf(minimum * 2, rate * 2))
+                rec = mic
+                check(mic.state == AudioRecord.STATE_INITIALIZED)
+                if (current.cancelled) { mic.release(); return null }
+                mic.startRecording()
+                check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                return mic.asWakeInput()
+            } catch (e: RuntimeException) {
+                rec?.release()
+                if (e is SecurityException) throw e
+            }
         }
+        return null
+    }
+
+    /** Debug-only, local s16le replay. Same windows, gating, threshold and cooldown, no mic or provider. */
+    fun testPcmFile(path: String): String {
+        if (!BuildConfig.DEBUG) return "disabled"
         return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(flat), longArrayOf(1L, 76L, 32L, 1L)).use { input ->
-                s.run(mapOf(embInputName to input)).use { res ->
-                    val out = flattenFloats(res[0].value)
-                    if (out.size >= 96) out.copyOfRange(out.size - 96, out.size) else null
+            loadModels().use { model ->
+                val stream = WakeStream(model)
+                val pcm = ShortArray(WakeStream.STEP)
+                val bytes = ByteArray(pcm.size * 2)
+                val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                var peak = 0f
+                var first = -1L
+                var commandPrefixMs = 0
+                var hits = 0
+                var ms = 0L
+                File(path).inputStream().buffered().use { input ->
+                    while (true) {
+                        var read = 0
+                        while (read < bytes.size) {
+                            val n = input.read(bytes, read, bytes.size - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        if (read != bytes.size) break
+                        buf.rewind()
+                        buf.get(pcm)
+                        ms += WakeStream.STEP_MS
+                        if (stream.accept(pcm, ms)) {
+                            if (first < 0) {
+                                first = ms
+                                commandPrefixMs = stream.takeCommandPrefix().size * 1000 / WakeStream.RATE
+                            }
+                            hits++
+                        }
+                        peak = maxOf(peak, stream.score)
+                    }
                 }
+                "duration_ms=$ms peak=${"%.6f".format(Locale.US, peak)} hits=$hits first_ms=$first threshold=${WakeStream.THRESHOLD} command_prefix_ms=$commandPrefixMs"
             }
-        }.getOrNull()
-    }
-
-    private fun runClassifier(feats: ArrayDeque<FloatArray>): Float? {
-        val e = env ?: return null
-        val s = kwSession ?: return null
-        val flat = FloatArray(kwFrames * 96)
-        var p = 0
-        for (f in feats) {
-            System.arraycopy(f, 0, flat, p, 96)
-            p += 96
-        }
-        return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(flat), longArrayOf(1L, kwFrames.toLong(), 96L)).use { input ->
-                s.run(mapOf(kwInputName to input)).use { res ->
-                    flattenFloats(res[0].value).firstOrNull()
-                }
-            }
-        }.getOrNull()
-    }
-
-    private fun flattenFloats(value: Any?): FloatArray {
-        val out = ArrayList<Float>(256)
-        fun walk(v: Any?) {
-            when (v) {
-                is FloatArray -> for (x in v) out += x
-                is Array<*> -> for (x in v) walk(x)
-            }
-        }
-        walk(value)
-        return out.toFloatArray()
+        }.getOrElse { "PCM test failed (${it.javaClass.simpleName})" }
     }
 
     companion object {
         private const val TAG = "PhoneDive"
-        private const val THRESHOLD = 0.35f
-        private const val COOLDOWN_MS = 2200L
+        @Volatile private var invalidModel = false
+
+        /** Only packaged assets are selectable. Verify hashes, shapes and a dry run before arming. */
+        fun unavailableReason(context: Context): Int? {
+            if (invalidModel) return R.string.wake_model_invalid
+            val packaged = runCatching { context.assets.list("wakeword")?.toSet() }.getOrNull().orEmpty()
+            if (!packaged.containsAll(WakeModels.expectedHashes.keys)) {
+                return R.string.wake_model_missing
+            }
+            return null
+        }
     }
 }

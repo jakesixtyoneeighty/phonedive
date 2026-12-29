@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.PhoneDive" parent="MojoBase">
+        <item name="android:windowSplashScreenBackground">@color/mojo_canvas</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+    </style>
+</resources>

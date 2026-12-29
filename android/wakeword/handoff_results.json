@@ -1,0 +1,113 @@
+{
+  "cooldown_ms": 1280,
+  "minimum_real_ms": 400,
+  "sha256": "1f291af0d917347ae4e550fd597f2ebdd0181bfa1663fb68522bdaa90f3db112",
+  "study": "post-hoc command timing",
+  "test": {
+    "command_fixtures": [
+      {
+        "handoff_ms": 2000,
+        "hit_ms": 2160,
+        "keyword_end_ms": 2151.625,
+        "phrase": "Hey Mojo open settings.",
+        "prefix_ms": 160,
+        "scene": "clean",
+        "speaker": "us-210",
+        "word_end_ms": 2708.9375,
+        "word_start_ms": 2418.6875
+      },
+      {
+        "handoff_ms": 2080,
+        "hit_ms": 2240,
+        "keyword_end_ms": 2097.125,
+        "phrase": "Hey Mojo open settings.",
+        "prefix_ms": 160,
+        "scene": "clean",
+        "speaker": "gb-90",
+        "word_end_ms": 2398.9375,
+        "word_start_ms": 2131.9375
+      }
+    ],
+    "command_hits": 107,
+    "handoff": {
+      "first_word": {
+        "clipped_over_80_ms": 0,
+        "clipped_up_to_80_ms": 2,
+        "complete": 105,
+        "lost": 0
+      },
+      "onset_to_boundary_ms": {
+        "max": 24.19,
+        "min": -494.44,
+        "p50": -115.88,
+        "p90": -42.69,
+        "p95": -29.02
+      }
+    },
+    "handoff_before_aligned_keyword_end": 93,
+    "missed_commands": 22,
+    "newly_complete": 44,
+    "prefix_ms_counts": {
+      "0": 7,
+      "160": 40,
+      "80": 60
+    },
+    "trigger": {
+      "first_word": {
+        "clipped_over_80_ms": 9,
+        "clipped_up_to_80_ms": 37,
+        "complete": 61,
+        "lost": 0
+      },
+      "onset_to_boundary_ms": {
+        "max": 130.5,
+        "min": -334.44,
+        "p50": -16.25,
+        "p90": 72.5,
+        "p95": 93.15
+      }
+    }
+  },
+  "threshold": 0.992,
+  "tune": {
+    "command_hits": 80,
+    "handoff": {
+      "first_word": {
+        "clipped_over_80_ms": 0,
+        "clipped_up_to_80_ms": 3,
+        "complete": 77,
+        "lost": 0
+      },
+      "onset_to_boundary_ms": {
+        "max": 16.44,
+        "min": -332.62,
+        "p50": -119.41,
+        "p90": -38.81,
+        "p95": -14.37
+      }
+    },
+    "handoff_before_aligned_keyword_end": 68,
+    "missed_commands": 13,
+    "newly_complete": 42,
+    "prefix_ms_counts": {
+      "0": 4,
+      "160": 40,
+      "80": 36
+    },
+    "trigger": {
+      "first_word": {
+        "clipped_over_80_ms": 4,
+        "clipped_up_to_80_ms": 41,
+        "complete": 35,
+        "lost": 0
+      },
+      "onset_to_boundary_ms": {
+        "max": 155.19,
+        "min": -252.62,
+        "p50": 8.28,
+        "p90": 70.22,
+        "p95": 77.63
+      }
+    }
+  }
+}

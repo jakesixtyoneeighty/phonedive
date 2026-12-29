@@ -1,0 +1,10 @@
+<resources>
+    <string name="picker_options">Options</string>
+    <string name="picker_close">Close picker</string>
+    <string name="picker_live_disclosure">During a session, this provider may receive your screen and the audio you share.</string>
+    <string name="picker_sign_in_error">Sign-in didn’t finish. Try again.</string>
+    <string name="picker_refresh_models">Signed in. Open settings to refresh your model list.</string>
+    <string name="picker_save_error">Couldn’t save the key on this phone. Try again.</string>
+    <string name="picker_switch_settings">Use %1$s and open settings</string>
+    <string name="picker_switch_models">Use OpenRouter and browse models</string>
+</resources>

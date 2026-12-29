@@ -1,17 +1,17 @@
 # Phone Control Checks and Benchmarks
 
-Practical verification checklist for PhoneDive on Android and iPhone. Use this guide before inviting testers or comparing builds.
+Practical verification checklist for Hey Mojo on Android and PhoneDive on iPhone. Use this guide before inviting testers or comparing builds.
 
 ## 1. Automated offline checks
 
-Run all three test suites from the repository root before touching a phone:
+Run the relevant platform checks from the repository root before device testing.
 
 ```bash
 # iOS logic, protocol replay, foreground gate, scroll guard and redacted report checks
 (cd ios && swift test)
 
-# Android protocol replay, foreground gate, scroll guard and ShareRequest consent checks
-(cd android && ./gradlew testDebugUnitTest)
+# Android debug build, tests and lint
+(cd android && ./gradlew assembleDebug testDebugUnitTest lintDebug)
 
 # Benchmark log parser checks (ignores raw/unrecognized text and failed samples)
 python3 -B -m unittest discover -s tools -p 'test_benchmark.py'
@@ -32,12 +32,17 @@ Verify touch delivery locally before signing into any AI provider.
 
 ### Android
 
-1. Install the latest APK and open PhoneDive.
-2. Complete **Turn on phone control** (Accessibility → PhoneDive Controls). Confirm the app advances automatically when Accessibility connects.
-3. On **Test one tap**, keep the full target button visible and tap **Test one tap** without touching the target manually.
-4. Confirm **Tap verified** appears.
-5. Open **Fix a problem → Preview support details** and confirm `Controls: true`, `Tap verified: true`, and `PD_METRIC test_tap_ms=<ms> ok=1`.
-6. Use **Run the local tap test again** from the home screen to re-verify after app updates or permission changes without resetting your AI account, or open **Settings → Routines & More → Run local speed & tap benchmark** to measure tap burst, scroll distance/drift, horizontal carousel, bilingual typing, and screen capture locally.
+1. Open the local Hey Mojo debug build on a test device. Check the package and signing certificate before updating an existing installation.
+2. Complete **Turn on phone control** under **Accessibility → Hey Mojo Controls**. Confirm the app advances when Accessibility connects.
+3. Open **Settings → Routines, Notes & Options → Test tap control** outside an active session. Keep the full target visible and tap **Test one tap** without touching the target manually.
+4. Confirm **Tap verified** appears. Under **Help & diagnostics → Preview support details**, verify that the controls and test indicators are true and that `PD_METRIC test_tap_ms=<ms> ok=1` appears.
+5. Use **Run local speed & tap benchmark** in the same settings section for gesture, scrolling and typing checks. See the [offline checks and Pixel protocol](../android/wakeword/README.md) for the wake phrase.
+
+#### Android home screen regressions
+
+- At 100% and 150% text size, type a draft, open the provider sheet, dismiss it and then open the microphone modes. The keyboard should stay hidden across both sheets. Return to the composer, check the exact draft and confirm nothing ran. Press Send once to submit a harmless test command.
+- With a recognizer that reports input levels, tap the mic in silence, apply a steady sound and return to silence. Check that the red ring expands and returns to its original size after decay. A silent start should never retain the pressed scale. Repeat with system animations off. Both the ring and the working indicator should hold still, with text and Stop still present.
+- On an isolated emulator, test a speech service without its own microphone grant while Hey Mojo has permission. Expect one explanation and a typing action. With the service restored, press Stop over another app and verify the recording operation ends.
 
 ### iPhone (iOS 27+)
 
@@ -56,6 +61,7 @@ Test each case on a physical phone in both English and Arabic:
 | **Android share cancel** | Start Skydive (or fast screen capture), tap **Cancel** on the Android screen-sharing dialog. Confirm toast *"Sharing cancelled. No session started."* and zero active session, microphone or accessibility screenshots. |
 | **Android optional screenshot consent** | In Settings → Optional permissions, **Use occasional screenshots** defaults to Off. Enabling it shows an explicit disclosure dialog; disabling it immediately stops an active Skydive session. |
 | **Type Only mode (iOS & Android)** | Select **Type instead of speaking** during setup. Confirm microphone permission is never requested and a typed Skydive or planner request runs without mic access. Lock the iPhone during a Type Only Skydive session and confirm capture ends immediately. |
+| **Volume Down (Android)** | Enable push-to-talk during a session. Check that a tap changes volume, a hold starts listening, and key-up ends the hold even without speech. Repeat after muting Hands-Free and verify that mute is restored. In Type Only the same hold must not open audio. Double-tap during approval and while armed to check cancellation and microphone release. |
 | **Assistant choice & privacy copy** | Confirm **ChatGPT for individual requests** and **Live screen and voice with Skydive** are clearly separated (no "WebRTC" jargon on setup), backup failover defaults to **Off** for new installs, and privacy disclosure names who receives screen/notifications/audio. |
 | **Guided Calculator practice** | Run **Open Calculator and press 8 × 7 then equals** (Arabic: **افتح الآلة الحاسبة واضغط ٨ × ٧ ثم يساوي**), verify **56** on screen, run **Now add 4** (**الآن أضف ٤**), verify **60**, then return and tap **Stop**. |
 | **Confirmations never auto-proceed** | Trigger a payment/send/delete/sensitive confirmation and stay silent until timeout. Confirm the action is **declined**, never auto-approved. |

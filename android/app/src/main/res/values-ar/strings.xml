@@ -1,76 +1,59 @@
 <resources>
-    <string name="app_name">PhoneDive</string>
-    <string name="service_name">تحكم PhoneDive</string>
-    <string name="service_description">يسمح لتطبيق PhoneDive بقراءة الشاشة والتقاط نوافذ التطبيقات والنقر والسحب والتمرير والكتابة عندما تطلب ذلك. لا يعمل شيء حتى تقوم بتشغيل PhoneDive.</string>
-    <string name="notif_service_name">ذاكرة PhoneDive</string>
-    <string name="text_action_label">اسأل PhoneDive</string>
+    <string name="app_name">Hey Mojo</string>
+    <string name="service_name">تحكّم Hey Mojo</string>
+    <string name="service_description">يستطيع Hey Mojo أثناء الجلسة قراءة الشاشة والتقاط صور لها والنقر والسحب والتمرير والكتابة نيابةً عنك. أوقف الجلسة قبل فتح محتوى خاص.</string>
+    <string name="notif_service_name">وصول Hey Mojo إلى الإشعارات</string>
+    <string name="text_action_label">اسأل موجو</string>
 
     <!-- Status & Header -->
-    <string name="status_active">نشط</string>
-    <string name="status_ready">جاهز</string>
-    <string name="status_setup">إعداد</string>
-    <string name="hero_headline_ready">جاهز متى ما أردت</string>
-    <string name="hero_headline_active">PhoneDive يعمل الآن</string>
     <string name="action_done">تم</string>
 
     <!-- Hero & Quick Run -->
-    <string name="btn_start_diving">ابدأ التحكم</string>
-    <string name="btn_stop_session">إيقاف الجلسة</string>
-    <string name="btn_enable_controls">تفعيل التحكم</string>
-    <string name="hint_quick_command">اسأل أو اكتب أمراً…</string>
-    <string name="btn_run">تشغيل</string>
-    <string name="toast_enable_controls_first">فعّل خدمة التحكم أولاً</string>
-    <string name="toast_enable_accessibility_first">فعّل إمكانية الوصول أولاً</string>
+    <string name="btn_stop_session">إيقاف</string>
+    <string name="btn_enable_controls">تفعيل التحكم بالهاتف</string>
+    <string name="hint_quick_command">اسأل موجو…</string>
+    <string name="btn_run">إرسال الطلب</string>
+    <string name="toast_enable_controls_first">فعّل «تحكّم Hey Mojo» أولًا.</string>
 
     <!-- Setup Wizard -->
-    <string name="setup_title">إعداد PhoneDive</string>
     <string name="setup_step_of">الخطوة %1$d من %2$d</string>
     <string name="setup_step_mic">السماح بالميكروفون</string>
-    <string name="setup_step_ai">اختر الذكاء الاصطناعي</string>
+    <string name="setup_step_ai">اختيار المزوّد</string>
     <string name="setup_step_access">تفعيل التحكم بالهاتف</string>
-    <string name="setup_mic_desc">يستمع PhoneDive لأوامرك الصوتية.</string>
-    <string name="setup_mic_blocked_desc">الميكروفون متوقف لتطبيق PhoneDive. فعّله من إعدادات التطبيق.</string>
+    <string name="setup_mic_desc">اسمح بالأوامر الصوتية أو اختر «كتابة فقط». قد يتلقّى المزوّد صوتك أثناء الجلسة.</string>
+    <string name="setup_mic_blocked_desc">اسمح لتطبيق Hey Mojo باستخدام الميكروفون من إعدادات التطبيق.</string>
     <string name="btn_allow_mic">السماح بالميكروفون</string>
     <string name="btn_open_app_settings">فتح إعدادات التطبيق</string>
     <string name="link_type_instead">الكتابة بدل التحدث</string>
-    <string name="setup_ai_desc">اختر واحدًا. يمكنك تغييره لاحقًا. قد تعرض صفحة دخول ChatGPT اسم Codex.</string>
+    <string name="setup_ai_desc">يمكنك تغيير المزوّد لاحقًا. قد يظهر اسم Codex عند تسجيل الدخول إلى ChatGPT.</string>
     <string name="btn_signin_chatgpt">ChatGPT للطلبات المنفردة</string>
     <string name="toast_opening_chatgpt">جاري فتح تسجيل دخول ChatGPT…</string>
     <string name="hint_paste_gemini_key">الصق مفتاح Gemini API</string>
     <string name="btn_save">حفظ</string>
     <string name="link_get_free_gemini_key">احصل على مفتاح مجاني من Google AI Studio ↗</string>
-    <string name="setup_access_desc">1. اضغط على «تحكم PhoneDive» وفعّل المفتاح.\n2. اضغط «سماح». سيفتح PhoneDive تلقائيًا.</string>
+    <string name="setup_access_desc">يحتاج موجو إلى إذن لقراءة شاشتك والنقر والكتابة نيابةً عنك.\n\nفعّل «تحكّم Hey Mojo»، ثم اضغط على «سماح» للعودة إلى هنا.</string>
     <string name="btn_open_accessibility">فتح إعدادات إمكانية الوصول</string>
-    <string name="setup_step_block">أزل التقييد</string>
-    <string name="setup_block_desc">يقيّد أندرويد التحكم بالهاتف لأن PhoneDive ليس من Google Play. افعل هذا أولًا، ولمرة واحدة فقط.</string>
-    <string name="setup_block_steps">1. اضغط على «تحكم PhoneDive».\n2. أغلق الرسالة وارجع إلى هنا.\n3. يفتح PhoneDive معلومات التطبيق. اضغط القائمة ⋮ في الأعلى.\n4. اضغط «%1$s». قد يطلب هاتفك بصمتك أو رمز PIN.</string>
+    <string name="setup_step_block">السماح بالإعدادات المحظورة</string>
+    <string name="setup_block_desc">قد يقيّد أندرويد التحكم بالهاتف للتطبيقات المثبّتة من خارج Google Play. لا تسمح بالوصول إلا إذا كنت تثق بهذه النسخة من Hey Mojo.</string>
+    <string name="setup_block_steps">1. اضغط على «تحكّم Hey Mojo».\n2. أغلق الرسالة وارجع إلى هنا.\n3. في معلومات التطبيق، اضغط على ⋮ في الأعلى.\n4. اضغط على «%1$s». قد يطلب أندرويد بصمتك أو رمز PIN.</string>
     <string name="setup_block_menu">السماح بالإعدادات المحظورة</string>
-    <string name="setup_block_toast_tap">اضغط «تحكم PhoneDive»، وأغلق الرسالة، ثم ارجع.</string>
+    <string name="setup_block_toast_tap">اضغط على «تحكّم Hey Mojo»، وأغلق الرسالة، ثم ارجع إلى هنا.</string>
     <string name="setup_block_toast_menu">اضغط القائمة ⋮ في الأعلى، ثم «%1$s».</string>
     <string name="setup_block_skip_tap">أنهيت 1 و2؟ افتح معلومات التطبيق</string>
     <string name="setup_block_again">ما زال مقيّدًا؟ أزل التقييد مرة أخرى</string>
-    <string name="setup_picture_note">قد يختلف شكل هاتفك قليلًا.</string>
-    <string name="update_title">PhoneDive %1$s جاهز</string>
-    <string name="update_desc">اضغط «تحديث»، ثم افتح الملف بعد تنزيله واضغط «تحديث» مرة أخرى. تبقى إعداداتك.</string>
-    <string name="update_button">تحديث</string>
-    <string name="update_none">لديك أحدث نسخة.</string>
-    <string name="update_no_answer">تعذّر التحقق الآن. حاول لاحقًا.</string>
-    <string name="update_check">النسخة %1$s · تحقق من التحديثات</string>
     <string name="setup_samsung_hint">على هاتف سامسونج، افتح «التطبيقات المثبتة» أولًا.</string>
     <string name="setup_ai_chatgpt_about">يتحدث معك ويرى شاشتك. سجّل الدخول بخطة ChatGPT تتضمن Skydive، مثل Pro.</string>
     <string name="setup_ai_free">مجاني</string>
     <string name="setup_ai_gemini_about">يتحدث معك ويرى شاشتك. يحتاج إلى مفتاح مجاني من Google دون بطاقة بنكية.</string>
     <string name="setup_key_refused">لا تقبل Google هذا المفتاح. انسخ المفتاح كاملًا مرة أخرى.</string>
-    <string name="setup_ai_more">خيارات أخرى</string>
+    <string name="setup_ai_more">كل المزوّدين</string>
     <string name="setup_ai_single">ChatGPT، طلب واحد في كل مرة</string>
     <string name="setup_ai_single_about">يعمل دون Skydive. تنطبق حدود خطتك.</string>
 
     <!-- Battery & Shortcut Tips -->
-    <string name="battery_tip_title">أبقِ PhoneDive يعمل في الخلفية</string>
-    <string name="battery_tip_desc">بعض الهواتف توقف التطبيقات في الخلفية لتوفير البطارية. اسمح باستخدام البطارية دون قيود لمنع ذلك.</string>
     <string name="btn_allow">سماح</string>
     <string name="btn_not_now">ليس الآن</string>
-    <string name="shortcut_tip_desc">أضف زر PhoneDive إلى الإعدادات السريعة (اسحب شريط الإشعارات ← تعديل) أو فعّله كمساعد افتراضي.</string>
+    <string name="shortcut_tip_desc">أضف Hey Mojo إلى الإعدادات السريعة أو اختره مساعدًا افتراضيًا في الإعدادات.</string>
 
     <!-- Starter Chips -->
     <string name="starter_open_youtube">افتح يوتيوب</string>
@@ -80,13 +63,9 @@
 
     <!-- Settings Sections -->
     <string name="section_app_language">لغة التطبيق</string>
-    <string name="label_app_language">لغة الواجهة</string>
-    <string name="hint_app_language_en">واجهة التطبيق بالإنجليزية.</string>
-    <string name="hint_app_language_ar">واجهة التطبيق بالعربية مع اتجاه من اليمين إلى اليسار.</string>
     <string name="lang_english">English</string>
     <string name="lang_arabic">العربية</string>
     <string name="lang_auto">تلقائي</string>
-    <string name="section_model">النموذج</string>
     <string name="section_voice">الصوت</string>
     <string name="section_required_access">الصلاحيات الأساسية والاستمرارية</string>
     <string name="section_optional_shortcuts">اختصارات اختيارية</string>
@@ -94,14 +73,6 @@
     <string name="advanced_toggle_open">الروتينات والملاحظات والخيارات ▴</string>
 
     <!-- Providers -->
-    <string name="provider_tag_free_voice_vision">مجاني · صوت ورؤية</string>
-    <string name="provider_tag_voice_vision">صوت ورؤية</string>
-    <string name="provider_tag_api_key">مفتاح API</string>
-    <string name="provider_tag_connected">متصل</string>
-    <string name="provider_tag_your_plan">خطتك</string>
-    <string name="provider_tag_ready">جاهز</string>
-    <string name="provider_tag_free_api">API مجاني</string>
-    <string name="provider_tag_local_bridge">جسر محلي</string>
     <string name="openai_rt_desc">واجهة OpenAI Realtime الرسمية · صوت فوري 24 kHz + شاشة حية + أدوات</string>
     <string name="hint_key_saved_update">تم حفظ المفتاح · الصق للتحديث</string>
     <string name="hint_key_saved">تم حفظ المفتاح</string>
@@ -117,7 +88,6 @@
     <string name="toast_key_removed">تم حذف المفتاح</string>
     <string name="btn_remove">حذف</string>
     <string name="link_get_openrouter_key">احصل على مفتاح OpenRouter ↗</string>
-    <string name="provider_tag_100_models">+100 نموذج</string>
     <string name="label_main_model">النموذج الرئيسي</string>
     <string name="label_backup_model">النموذج الاحتياطي</string>
     <string name="option_none">بدون</string>
@@ -131,7 +101,7 @@
     <string name="backup_auto">تلقائي (المزوّد التالي الجاهز)</string>
     <string name="backup_off">إيقاف</string>
     <string name="dialog_backup_provider_title">المزوّد الاحتياطي</string>
-    <string name="hint_backup_provider">إذا تعثّر النموذج الرئيسي قبل التنفيذ، يحوّل PhoneDive تلقائياً للاحتياطي.</string>
+    <string name="hint_backup_provider">إذا تعثّر النموذج الرئيسي قبل التنفيذ، يعيد موجو المحاولة مع المزوّد الاحتياطي.</string>
     <string name="switch_native_aec">إلغاء الصدى العتادي (AEC)</string>
     <string name="hint_native_aec">أندرويد 13+: تحدث أثناء تشغيل الفيديو أو الردود الصوتية بدون سماعات.</string>
     <string name="err_add_openrouter_key">أضف مفتاح OpenRouter في الإعدادات.</string>
@@ -144,7 +114,7 @@
     <string name="quick_status_starting_fmt">جاري البدء بـ «%1$s»</string>
     <string name="quick_status_paused_fmt">متوقف مؤقتاً: «%1$s». قل كمّل للمتابعة.</string>
     <string name="quick_status_last_fmt">آخر إجراء: %1$s</string>
-    <string name="quick_status_idle">جاهز للاستماع.</string>
+    <string name="quick_status_idle">جاهز.</string>
     <string name="toast_saved">تم الحفظ</string>
     <string name="btn_sign_out">تسجيل الخروج</string>
     <string name="gemini_live_model_1_desc">حدود الاستخدام تعتمد على مشروع Google AI Studio.</string>
@@ -188,16 +158,13 @@
     <!-- Voice & Speech -->
     <string name="label_listening">الاستماع</string>
     <string name="mic_smart">ذكي</string>
-    <string name="mic_smart_full">ضغط ذكي</string>
-    <string name="mic_wake">Hey Jarvis</string>
-    <string name="mic_live">مباشر</string>
+    <string name="mic_wake">Hey Mojo</string>
     <string name="mic_live_full">استماع مستمر</string>
-    <string name="mic_type">كتابة</string>
     <string name="mic_type_full">كتابة فقط</string>
-    <string name="mic_hint_wake">كلمة تنبيه محلية \"Hey Jarvis\" · بدون إرسال صوت حتى النداء</string>
-    <string name="mic_hint_live">استماع مستمر مع عزل الضوضاء</string>
-    <string name="mic_hint_type">الميكروفون مكتوم · اضغط الكرة للكتابة</string>
-    <string name="mic_hint_smart">الميكروفون متوقف عند الراحة · اضغط الكرة أو استمر بزر خفض الصوت</string>
+    <string name="mic_hint_wake">يستمع الهاتف لعبارة «Hey Mojo» محليًا. انتظر إشارة الاستماع قبل إعطاء الأمر. يبقى صوت الانتظار على جهازك.</string>
+    <string name="mic_hint_live">يبقى الميكروفون قيد التشغيل أثناء الجلسة. قد يتلقّى المزوّد الصوت.</string>
+    <string name="mic_hint_type">يبقى الميكروفون متوقفًا. اضغط على الزر العائم للكتابة.</string>
+    <string name="mic_hint_smart">يتوقف الميكروفون عند الانتظار. اضغط عليه أو استمر بالضغط على زر خفض الصوت للتحدث.</string>
     <string name="label_voice_language">لغة الصوت والذكاء الاصطناعي</string>
     <string name="lang_hint_locked_fmt">%1$s فقط · تبقى الردود بلغة %1$s حتى عند ذكر أسماء تطبيقات بلغة أخرى</string>
     <string name="lang_hint_auto">يكتشف أي لغة تلقائياً لكل جملة بدون خلط اللغات في نفس الرد</string>
@@ -250,7 +217,7 @@
     <string name="state_follow_up">متابعة</string>
     <string name="state_processing">معالجة</string>
     <string name="state_thinking">تفكير</string>
-    <string name="state_acting">تنفيذ</string>
+    <string name="state_acting">جارٍ التنفيذ</string>
     <string name="state_confirm">تأكيد</string>
     <string name="state_recording">تسجيل</string>
     <string name="state_done">تم</string>
@@ -260,18 +227,14 @@
     <string name="hint_follow_up">متابعة…</string>
     <string name="btn_send">إرسال</string>
     <string name="overlay_mode_smart">الوضع: ذكي</string>
-    <string name="overlay_mode_wake">الوضع: Hey Jarvis</string>
+    <string name="overlay_mode_wake">بانتظار «Hey Mojo»</string>
     <string name="overlay_mode_live">الوضع: مباشر</string>
     <string name="overlay_mode_type">الوضع: كتابة</string>
     <string name="overlay_chip_smart">ذكي</string>
-    <string name="overlay_chip_wake">Jarvis</string>
+    <string name="overlay_chip_wake">Hey Mojo</string>
     <string name="overlay_chip_live">مباشر</string>
     <string name="overlay_chip_type">كتابة</string>
     <string name="hint_type_command">اكتب أمراً…</string>
-    <string name="confirm_say_yes_no">قل «نعم» أو «لا»</string>
-    <string name="confirm_countdown_fmt">المتابعة خلال %1$d ث — اضغط إلغاء أو قل «لا» للإيقاف</string>
-    <string name="confirm_proceed_now">متابعة الآن</string>
-    <string name="confirm_cue_countdown_fmt">%1$s. المتابعة خلال %2$d ثوانٍ، قل إلغاء للإيقاف.</string>
 
     <!-- Prompts, Confirmations & Runtime Alerts -->
     <string name="prompt_yes">نعم</string>
@@ -279,7 +242,6 @@
     <string name="prompt_stopped">تم الإيقاف</string>
     <string name="prompt_cancelled">تم الإلغاء</string>
     <string name="prompt_paused">بانتظار انتهائك</string>
-    <string name="prompt_error_fmt">خطأ: %1$s</string>
     <string name="prompt_risky_tap_fmt">تأكيد «%1$s»؟</string>
     <string name="prompt_confirm_question_fmt">%1$s؟</string>
     <string name="err_add_openai_key">أضف مفتاح OpenAI في الإعدادات.</string>
@@ -289,13 +251,13 @@
     <string name="macro_saved_fmt">تم حفظ «%1$s» (%2$d خطوات)</string>
     <string name="macro_cancelled">تم إلغاء التسجيل</string>
     <string name="macro_detail_fmt">روتين «%1$s»</string>
-    <string name="macro_recording_fmt">بدأ تسجيل «%1$s». اضغط الكرة للحفظ.</string>
+    <string name="macro_recording_fmt">بدأ تسجيل «%1$s». اضغط على الزر العائم للحفظ.</string>
     <string name="risk_system_permission">التحكم بنافذة صلاحيات النظام</string>
     <string name="risk_enter_password">إدخال كلمة المرور</string>
     <string name="risk_send_message">إرسال الرسالة</string>
     <string name="risk_call_fmt">الاتصال بـ %1$s</string>
     <string name="toast_paused_in_settings">توقفت الخدمة مؤقتاً في الإعدادات وستعود تلقائياً.</string>
-    <string name="toast_turn_on_controls_first">فعّل تحكم PhoneDive أولاً.</string>
+    <string name="toast_turn_on_controls_first">فعّل «تحكّم Hey Mojo» أولًا.</string>
 
     <!-- Action Step Verbs -->
     <string name="step_tap">ضغط</string>
@@ -324,19 +286,24 @@
     <string name="step_back">رجوع</string>
     <string name="step_enter">إرسال</string>
     <string name="step_home">الرئيسية</string>
+    <string name="step_erase">حذف الحرف السابق</string>
+    <string name="step_recents">التطبيقات الأخيرة</string>
+    <string name="step_screenshot">لقطة شاشة</string>
+    <string name="step_read_screen">قراءة الشاشة</string>
+    <string name="step_device_info">قراءة معلومات الجهاز</string>
     <string name="step_with_target_fmt">%1$s «%2$s»</string>
 
     <!-- Foreground Notification, Tile, Widget & Voice -->
-    <string name="notif_channel_session">جلسة PhoneDive</string>
-    <string name="notif_listening_title">PhoneDive يستمع</string>
-    <string name="notif_listening_text">تحدث في أي وقت. اضغط إنهاء للإيقاف.</string>
-    <string name="notif_action_end">إنهاء</string>
+    <string name="notif_channel_session">جلسات Hey Mojo</string>
+    <string name="notif_listening_title">جلسة Hey Mojo</string>
+    <string name="notif_action_end">إيقاف</string>
     <string name="tile_set_up">إعداد</string>
     <string name="tile_active">نشط</string>
     <string name="tile_tap_to_talk">اضغط للتحدث</string>
-    <string name="widget_ask_phonedive">اسأل PhoneDive</string>
-    <string name="voice_gemini_failed">فشل التحويل الصوتي في Gemini. سيتم استخدام صوت النظام مؤقتاً.</string>
-    <string name="voice_mic_missing">صلاحية الميكروفون مفقودة. اسمح بالميكروفون في PhoneDive.</string>
+    <string name="widget_ask_phonedive">اسأل موجو</string>
+    <string name="voice_gemini_failed">تعذّر تحويل الكلام إلى نص عبر Gemini. يجري استخدام التعرف الصوتي في أندرويد مؤقتًا.</string>
+    <string name="voice_mic_missing">اسمح لتطبيق Hey Mojo باستخدام الميكروفون من الإعدادات.</string>
+    <string name="voice_mic_unavailable">تعذّر تشغيل الميكروفون. تحقّق من إذن استخدام الميكروفون ثم حاول مجدّدًا.</string>
 
     <!-- Local Tools -->
     <string name="local_battery_fmt">البطارية %1$d%%</string>
@@ -357,7 +324,6 @@
     <string name="live_low">خفيف</string>
     <string name="live_medium">متوسط</string>
     <string name="skydive_desktop">دليل Skydive لأجهزة Mac وWindows ↗</string>
-    <string name="provider_tag_skydive_webrtc">ChatGPT WebRTC</string>
     <string name="skydive_sign_in">ربط ChatGPT لـ Skydive</string>
     <string name="skydive_reconnect">إعادة ربط Skydive</string>
     <string name="skydive_opening">جاري فتح تسجيل دخول ChatGPT لـ Skydive…</string>
@@ -367,15 +333,11 @@
     <string name="skydive_status_connecting">جاري الاتصال بـ Skydive…</string>
     <string name="practice_first">افتح الآلة الحاسبة واضغط ٨ × ٧ ثم يساوي</string>
     <string name="practice_next">الآن أضف ٤</string>
-    <string name="practice_hint">ابدأ جلسة. قل الطلب الأول أو اكتبه وتأكد من ظهور ٥٦. جرّب الطلب التالي وتأكد من ظهور ٦٠. عد إلى هنا واضغط إيقاف.</string>
-    <string name="practice_done">إنهاء التدريب أو تخطيه</string>
-    <string name="privacy_live">تتلقى OpenAI الشاشة المشتركة بما فيها الإشعارات الظاهرة والصوت الذي تشاركه. أوقف الجلسة قبل فتح محتوى خاص.</string>
-    <string name="privacy_turn">قد يتلقى المزوّد المختار طلباتك ومحتوى الشاشة والإشعارات الظاهرة وصوتك عند مشاركته. أوقف الجلسة قبل فتح محتوى خاص.</string>
     <string name="setup_help">المساعدة والتشخيص</string>
-    <string name="setup_help_body">• رُفض الحساب أو وصل للحد؟ بدّل إلى مساعد آخر في الإعدادات.\n• توقفت مشاركة الشاشة؟ افتح قفل الهاتف وابدأ مجددًا.\n• تعذّر الصوت؟ اسمح بالميكروفون أو اختر الكتابة فقط.\n• لا تعمل النقرات؟ أعد تفعيل تحكم PhoneDive في إمكانية الوصول.</string>
+    <string name="setup_help_body">• للتنشيط الصوتي، اختر Hey Mojo وابدأ جلسة. قل «Hey Mojo» وانتظر إشارة الاستماع ثم قل «افتح الإعدادات». يتعرّف الهاتف على عبارة التنشيط محليًا. قد يتلقّى المزوّد الأمر.\n• تعذّر إدخال الصوت؟ اسمح بالميكروفون أو اختر «كتابة فقط».\n• لا تعمل النقرات؟ فعّل «تحكّم Hey Mojo» من إعدادات إمكانية الوصول.\n• بلغ حسابك حدّ الاستخدام؟ غيّر المزوّد من الإعدادات.\n• توقفت مشاركة الشاشة؟ افتح قفل الهاتف وابدأ مجددًا.</string>
     <string name="test_uncertain">تعذر التحقق من النقرة. أبقِ الهدف ظاهرًا وحاول مجددًا.</string>
     <string name="test_title">اختبر نقرة واحدة</string>
-    <string name="test_note">أبقِ الهدف ظاهرًا. سينقر عليه التطبيق مرة واحدة على هذا الهاتف دون حساب ذكاء اصطناعي.</string>
+    <string name="test_note">أبقِ الهدف ظاهرًا. سينقر عليه موجو مرة واحدة على هذا الهاتف دون حساب ذكاء اصطناعي.</string>
     <string name="test_target">هدف النقرة</string>
     <string name="test_passed">تم التحقق من النقرة</string>
     <string name="share_cancelled">أُلغيت المشاركة. لم تبدأ جلسة.</string>
@@ -385,7 +347,7 @@
     <string name="share_stopped">توقفت مشاركة الشاشة فانتهت الجلسة.</string>
     <string name="quiet_ended">انتهت الجلسة بعد دقيقتين من الهدوء.</string>
     <string name="allow_screens">استخدام لقطات شاشة متقطعة</string>
-    <string name="allow_screens_hint">عند البدء من اختصار دون مشاركة مباشرة، يمكن للتطبيق إرسال لقطات شاشة إلى Skydive باستخدام تسهيلات الاستخدام. هل تسمح بذلك لجلسات الاختصار القادمة؟</string>
+    <string name="allow_screens_hint">عند البدء من اختصار دون مشاركة مباشرة، يستطيع Hey Mojo إرسال لقطات شاشة إلى Skydive عبر إمكانية الوصول. هل تسمح بذلك لجلسات الاختصار القادمة؟</string>
     <string name="help_preview">معاينة تفاصيل الدعم</string>
     <string name="help_copy">نسخ التفاصيل</string>
     <string name="test_repeat">اختبار النقر</string>
@@ -393,8 +355,7 @@
     <string name="switch_quiet_auto_end">إنهاء جلسة Skydive الهادئة</string>
     <string name="hint_quiet_auto_end">بعد دقيقتين دون استخدام تنتهي الجلسة وتتوقف مشاركة الشاشة.</string>
     <string name="switch_yolo_mode">وضع YOLO (تخطي التأكيدات)</string>
-    <string name="hint_yolo_mode">تنفيذ جميع الأوامر مباشرة دون إظهار نافذة التأكيد (نعم/لا).</string>
-    <string name="badge_yolo">YOLO</string>
+    <string name="hint_yolo_mode">تُنفّذ الإجراءات الحساسة دون طلب موافقتك.</string>
     <string name="openrouter_preset_label">السرعة مقابل الدقة</string>
     <string name="openrouter_preset_fastest">الأسرع</string>
     <string name="openrouter_preset_balanced">متوازن</string>
@@ -403,39 +364,47 @@
     <string name="openrouter_session_tally">الجلسة: %1$d خطوة · %2$s/خطوة · $%3$.4f</string>
     <string name="openrouter_credit_remaining">رصيد OpenRouter المتبقي: $%1$.2f</string>
     <string name="fault_pd60_title">حساب %1$s يحتاج مراجعة</string>
-    <string name="fault_pd60_steps">راجع خطتك أو مفتاح API، أو بدّل إلى مساعد آخر الآن.</string>
+    <string name="fault_pd60_steps">اختر مزوّدًا آخر ريثما تراجع الحساب أو مفتاح API.</string>
     <string name="fault_pd61_title">توقفت مشاركة الشاشة</string>
     <string name="fault_pd61_steps">أنهِ أي مشاركة شاشة أخرى وافتح القفل وحاول مجددًا.</string>
     <string name="fault_pd62_title">الميكروفون غير متاح</string>
-    <string name="fault_pd62_steps">انتقل إلى الكتابة فقط الآن أو فعّل الميكروفون في إعدادات التطبيق.</string>
+    <string name="fault_pd62_steps">اختر «كتابة فقط» للمتابعة دون ميكروفون.</string>
     <string name="fault_pd63_title">تعذّر التحكم بالهاتف</string>
-    <string name="fault_pd63_steps">أعد تفعيل تحكم PhoneDive في إمكانية الوصول وكرّر اختبار النقر.</string>
+    <string name="fault_pd63_steps">فعّل «تحكّم Hey Mojo» من إعدادات إمكانية الوصول.</string>
     <string name="fault_pd64_title">تعذر الاتصال بـ %1$s</string>
-    <string name="fault_pd64_steps">تحقق من الإنترنت وحاول مجددًا أو بدّل المساعد.</string>
+    <string name="fault_pd64_steps">تحقق من اتصالك بالإنترنت ثم حاول مجددًا.</string>
     <string name="fault_pd65_title">تم الوصول إلى حد %1$s</string>
-    <string name="fault_pd65_steps">انتظر تجدد الحد أو بدّل إلى مساعد آخر الآن.</string>
-    <string name="fault_action_switch_assistant">تبديل المساعد</string>
+    <string name="fault_pd65_steps">اختر مزوّدًا آخر حتى تتجدّد حصتك.</string>
+    <string name="fault_action_switch_assistant">تغيير المزوّد</string>
     <string name="fault_action_try_again">حاول مجددًا</string>
     <string name="speedcheck_title">اختبار السرعة المحلي</string>
     <string name="speedcheck_ready">يقيس سرعة النقر والتمرير والكتابة والتقاط الشاشة محليًا دون حساب ذكاء اصطناعي.</string>
     <string name="speedcheck_run">تشغيل الاختبار</string>
     <string name="speedcheck_done">انتهى الاختبار</string>
+    <string name="speedcheck_taps">١/٥ · اختبار النقر…</string>
+    <string name="speedcheck_scrolls">٢/٥ · اختبار التمرير العمودي…</string>
+    <string name="speedcheck_carousel">٣/٥ · اختبار التمرير الأفقي…</string>
+    <string name="speedcheck_typing">٤/٥ · اختبار الكتابة بلغتين…</string>
+    <string name="speedcheck_capture">٥/٥ · اختبار التقاط الشاشة…</string>
+    <string name="speedcheck_row">الصف %1$d · Hey Mojo</string>
+    <string name="speedcheck_card">بطاقة %1$d</string>
+    <string name="speedcheck_input">اختبار الكتابة</string>
+    <string name="speedcheck_error">تعذّر اختبار السرعة. حاول مرّة أخرى.</string>
+    <string name="speedcheck_stop_first">أوقف الجلسة الحالية قبل بدء الاختبار.</string>
     <string name="speedcheck_open">تشغيل اختبار السرعة والتحكم المحلي</string>
     <string name="privacy_short_fmt">يرى %1$s شاشتك أثناء الجلسة.</string>
     <string name="action_settings">الإعدادات</string>
     <string name="sheet_all_models">تصفّح كل النماذج…</string>
     <string name="sheet_more_settings">إعدادات أخرى</string>
     <string name="sheet_sign_in">تسجيل الدخول عبر ChatGPT</string>
+    <string name="signin_return">ارجع إلى Hey Mojo للتحقق من تسجيل الدخول.</string>
     <string name="sheet_opening">جارٍ فتح تسجيل الدخول…</string>
     <string name="tile_tip">أضف زر بدء بضغطة واحدة</string>
     <string name="mic_smart_name">اضغط للتحدث</string>
-    <string name="mic_live_about">تحدّث في أي وقت. يبقى PhoneDive مستمعًا.</string>
-    <string name="mic_smart_about">اضغط الكرة أو استمر بالضغط على خفض الصوت للتحدث.</string>
-    <string name="mic_wake_about">قل «Hey Jarvis» للبدء.</string>
+    <string name="mic_live_about">تحدّث في أي وقت أثناء الجلسة. يبقى الميكروفون قيد التشغيل.</string>
+    <string name="mic_smart_about">اضغط على الميكروفون أو استمر بالضغط على زر خفض الصوت للتحدث.</string>
+    <string name="mic_wake_about">قل «Hey Mojo» وانتظر إشارة الاستماع. يعمل التنشيط دون اتصال بالإنترنت.</string>
     <string name="mic_type_about">يبقى الميكروفون متوقفًا.</string>
-    <string name="confirm_ask">اسألني أولًا</string>
-    <string name="confirm_ask_about">توافق على الإجراءات الحساسة قبل تنفيذها.</string>
-    <string name="confirm_yolo_about">ينفّذ كل شيء دون أن يسألك.</string>
     <string name="about_skydive">يرى شاشتك مباشرة ويتحدث معك عبر حسابك في ChatGPT.</string>
     <string name="about_gemini_live">محادثة صوتية مباشرة من Google.</string>
     <string name="about_openai_realtime">محادثة صوتية مباشرة بمفتاح OpenAI.</string>

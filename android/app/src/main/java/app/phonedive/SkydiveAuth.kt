@@ -83,7 +83,7 @@ class SkydiveAuth(private val prefs: Prefs) {
                 val tabs = CustomTabsIntent.Builder().setShowTitle(true).build()
                 tabs.launchUrl(context, Uri.parse(authUrl))
             }
-            val code = awaitCallback(sock, state)
+            val code = awaitCallback(sock, state, signInReturnPage(context))
                 ?: throw SkydiveAuthException("Skydive sign-in cancelled or timed out.", accountIssue = true)
             exchange(code, verifier)
         }
@@ -93,7 +93,7 @@ class SkydiveAuth(private val prefs: Prefs) {
         prefs.clearSkydiveTokens()
     }
 
-    private fun awaitCallback(server: ServerSocket, expectedState: String): String? {
+    private fun awaitCallback(server: ServerSocket, expectedState: String, html: String): String? {
         server.soTimeout = 180_000
         while (true) {
             val conn = runCatching { server.accept() }.getOrNull() ?: return null
@@ -120,7 +120,6 @@ class SkydiveAuth(private val prefs: Prefs) {
                     else URLDecoder.decode(kv.substring(0, eq), "UTF-8") to URLDecoder.decode(kv.substring(eq + 1), "UTF-8")
                 }.toMap()
                 if (params["state"] != expectedState) return@use
-                val html = "<html><body style='background:#090C12;color:#fff;font-family:sans-serif;text-align:center;padding:60px'><h2>Skydive connected!</h2><p>You can return to PhoneDive now.</p></body></html>"
                 val resp = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: ${html.toByteArray().size}\r\n\r\n$html"
                 runCatching {
                     s.getOutputStream().write(resp.toByteArray())

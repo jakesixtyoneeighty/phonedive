@@ -1,20 +1,44 @@
 <resources>
-    <style name="Theme.PhoneDive" parent="Theme.Material3.Light.NoActionBar">
-        <item name="colorPrimary">#218DFA</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#0D9488</item>
-        <item name="colorSurface">#EFF7FE</item>
-        <item name="colorOnSurface">#0C1E38</item>
-        <item name="android:windowBackground">#CEEAFF</item>
+    <style name="MojoBase" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/mojo_fill</item>
+        <item name="colorSurfaceVariant">@color/mojo_field</item>
+        <item name="colorControlActivated">@color/mojo_signal</item>
+        <item name="colorOnPrimary">@color/mojo_paper</item>
+        <item name="colorSecondary">@color/mojo_paper</item>
+        <item name="colorSurface">@color/mojo_sheet</item>
+        <item name="colorOnSurface">@color/mojo_paper</item>
+        <item name="colorOnSurfaceVariant">@color/mojo_secondary</item>
+        <item name="android:colorAccent">@color/mojo_alert</item>
+        <item name="android:colorBackground">@color/mojo_canvas</item>
+        <item name="android:textColorPrimary">@color/mojo_paper</item>
+        <item name="android:textColorSecondary">@color/mojo_secondary</item>
+        <item name="android:textColorHint">@color/mojo_secondary</item>
+        <item name="android:windowBackground">@color/mojo_canvas</item>
+        <item name="android:forceDarkAllowed">false</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:alertDialogTheme">@style/MojoAlertDialog</item>
     </style>
 
-    <style name="Theme.PhoneDive.Dialog" parent="Theme.Material3.Light.Dialog">
+    <style name="Theme.PhoneDive" parent="MojoBase" />
+
+    <style name="Theme.PhoneDive.Dialog" parent="Theme.Material3.Dark.Dialog">
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowNoTitle">true</item>
+        <item name="android:colorAccent">@color/mojo_alert</item>
+        <item name="android:alertDialogTheme">@style/MojoAlertDialog</item>
+    </style>
+
+    <style name="MojoAlertDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/mojo_dialog</item>
+        <item name="android:colorBackground">@color/mojo_sheet</item>
+        <item name="android:colorAccent">@color/mojo_alert</item>
+        <item name="android:textColorPrimary">@color/mojo_paper</item>
+        <item name="android:textColorSecondary">@color/mojo_secondary</item>
+        <item name="android:textColorHint">@color/mojo_secondary</item>
+        <item name="android:colorControlActivated">@color/mojo_alert</item>
     </style>
 </resources>

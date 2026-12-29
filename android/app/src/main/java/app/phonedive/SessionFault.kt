@@ -13,6 +13,17 @@ data class SessionFault(
 
     val label: String get() = "PD-$code"
 
+    /** Both surfaces use the same localized recovery advice. Never interpolate a raw server response. */
+    internal val messageIds: Pair<Int, Int>
+        get() = when (code) {
+            60 -> R.string.fault_pd60_title to R.string.fault_pd60_steps
+            61 -> R.string.fault_pd61_title to R.string.fault_pd61_steps
+            62 -> R.string.fault_pd62_title to R.string.fault_pd62_steps
+            63 -> R.string.fault_pd63_title to R.string.fault_pd63_steps
+            65 -> R.string.fault_pd65_title to R.string.fault_pd65_steps
+            else -> R.string.fault_pd64_title to R.string.fault_pd64_steps
+        }
+
     companion object {
         fun classify(provider: String, message: String): SessionFault {
             val lower = message.lowercase(Locale.US)
